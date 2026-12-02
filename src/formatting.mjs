@@ -462,6 +462,8 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
       countdownText: '暂无 Gemini 额度记录',
       timeText: '',
       bucketBadges: [],
+      fiveHourFrac: null,
+      weeklyFrac: null,
     };
   }
 
@@ -496,6 +498,8 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
       countdownText: '暂无 Gemini 额度记录',
       timeText: '',
       bucketBadges: [],
+      fiveHourFrac: null,
+      weeklyFrac: null,
     };
   }
 
@@ -511,6 +515,8 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
       countdownText: '暂无 Gemini 额度记录',
       timeText: '',
       bucketBadges: [],
+      fiveHourFrac: null,
+      weeklyFrac: null,
     };
   }
 
@@ -582,6 +588,13 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
     ...(fiveHourInfo || weeklyInfo ? [] : parts),
   ].filter(Boolean);
 
+  const fiveHourFrac = fiveHourInfo
+    ? Math.max(0, Math.min(1, fiveHourInfo.expired ? 1 : fiveHourInfo.frac))
+    : null;
+  const weeklyFrac = weeklyInfo
+    ? Math.max(0, Math.min(1, weeklyInfo.expired ? 1 : weeklyInfo.frac))
+    : null;
+
   const detail = parts.join(' / ');
   if (allAvailable) {
     const isBucketInfoUnstarted = (info) => {
@@ -615,6 +628,8 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
       countdownText,
       timeText,
       bucketBadges,
+      fiveHourFrac,
+      weeklyFrac,
     };
   }
 
@@ -633,6 +648,8 @@ export function resolveGeminiQuotaAvailability(quota, { isCurrent = false, nowMs
     countdownText,
     timeText: depletedTimeText,
     bucketBadges,
+    fiveHourFrac,
+    weeklyFrac,
   };
 }
 

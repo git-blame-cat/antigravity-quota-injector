@@ -9,9 +9,13 @@ const UUID_DB_RE = /^[0-9a-f-]{36}\.db$/i;
 const RESET_MATCH_TOLERANCE_MS = 10 * 60 * 1000;
 const FULL_START_THRESHOLD = 0.995;
 const DEPLETED_THRESHOLD = 0.015;
-const MIN_EST_DELTA_FRAC = 0.01;
-const MIN_HISTORY_EST_DELTA_FRAC = 0.1;
+const MIN_EST_DELTA_FRAC_5H = 0.1;
+const MIN_EST_DELTA_FRAC_WEEKLY = 0.05;
 const DRIFT_MIN_DELTA_FRAC = 0.15;
+
+function minEstDeltaForWindow(win) {
+  return win === 'weekly' ? MIN_EST_DELTA_FRAC_WEEKLY : MIN_EST_DELTA_FRAC_5H;
+}
 const DRIFT_COST_RATIO_THRESHOLD = 0.25;
 const MAX_HISTORY_PER_ACCOUNT = 240;
 const RECENT_SEED_WINDOW_MS = 30 * 60 * 1000;
@@ -600,14 +604,31 @@ export function createUsageStatsManager({
     const nextTotals = aggregateRecordsByPool(parsed.records, knownPoolsSet, 0);
     let prevTotals = liveDbPoolTotals.get(filename);
     if (!prevTotals) {
+      const anchorTotals = aggregateRecordsByPool(
+        parsed.records.filter((r) => Number(r.tsMs || 0) < lastAccountAnchorMs),
+        knownPoolsSet,
+        0
+      );
       if (prevCached && Array.isArray(prevCached.records)) {
-        prevTotals = aggregateRecordsByPool(prevCached.records, knownPoolsSet, 0);
+        const cachedTotals = aggregateRecordsByPool(prevCached.records, knownPoolsSet, 0);
+        prevTotals = new Map();
+        for (const pk of new Set([...cachedTotals.keys(), ...anchorTotals.keys()])) {
+          const ca = cachedTotals.get(pk);
+          const an = anchorTotals.get(pk);
+          if (!ca) {
+            prevTotals.set(pk, an);
+          } else if (!an) {
+            prevTotals.set(pk, ca);
+          } else {
+            const merged = emptyUsageTotals();
+            for (const f of Object.keys(merged)) {
+              merged[f] = Math.max(Number(ca[f]) || 0, Number(an[f]) || 0);
+            }
+            prevTotals.set(pk, merged);
+          }
+        }
       } else {
-        prevTotals = aggregateRecordsByPool(
-          parsed.records.filter((r) => Number(r.tsMs || 0) < lastAccountAnchorMs),
-          knownPoolsSet,
-          0
-        );
+        prevTotals = anchorTotals;
       }
     }
 
@@ -673,7 +694,7 @@ export function createUsageStatsManager({
     const isActual = Boolean(
       cycle.completedFull && cycle.startedFromFull && !cycle.incomplete && usedTokens > 0 && usedUsd > 0
     );
-    if (!isActual && (usedTokens <= 0 || usedUsd <= 0 || deltaFrac < MIN_EST_DELTA_FRAC || cycle.incomplete)) {
+    if (!isActual && (usedTokens <= 0 || usedUsd <= 0 || deltaFrac < minEstDeltaForWindow(cycle.window) || cycle.incomplete)) {
       return false;
     }
 
@@ -771,6 +792,7 @@ export function createUsageStatsManager({
 
     const effPlan = String(planName || acct.planName || '').trim();
     const bucketUpdates = [];
+    const seenCycleKeys = new Set();
     let changed = false;
     let hadTransition = false;
     let hadQuotaDrop = false;
@@ -795,6 +817,7 @@ export function createUsageStatsManager({
         const resetTs = Number.isFinite(resetTsRaw) && resetTsRaw > 0 ? resetTsRaw : 0;
 
         const cycleKey = `${poolKey}::${win}`;
+        seenCycleKeys.add(cycleKey);
         const prev = acct.activeCycles[cycleKey];
 
         if (!prev) {
@@ -834,11 +857,23 @@ export function createUsageStatsManager({
           Math.abs(resetTs - prev.resetTs) > RESET_MATCH_TOLERANCE_MS &&
           !(wasWaitingFull && clampedFrac < FULL_START_THRESHOLD && resetTs >= prev.resetTs - RESET_MATCH_TOLERANCE_MS);
         const fracJumpedUp = clampedFrac > prev.lastFrac + 0.05;
+        const expiredResetToFull =
+          prev.resetTs > 0 &&
+          stillFull &&
+          Number(prev.minFrac) < FULL_START_THRESHOLD &&
+          (resetTs === 0 ? nowMs >= prev.resetTs : nowMs > prev.resetTs + RESET_MATCH_TOLERANCE_MS);
         const planChanged = Boolean(effPlan && prev.planName && effPlan !== prev.planName);
 
         // Guard against single-frame backend resetTime glitches while still well inside the active window.
         let confirmedResetShift = resetShifted;
-        if (resetShifted && !fracJumpedUp && !planChanged && !wasWaitingFull && nowMs < prev.resetTs - RESET_MATCH_TOLERANCE_MS) {
+        if (
+          resetShifted &&
+          !fracJumpedUp &&
+          !expiredResetToFull &&
+          !planChanged &&
+          !wasWaitingFull &&
+          nowMs < prev.resetTs - RESET_MATCH_TOLERANCE_MS
+        ) {
           const pending = prev.pendingResetShift;
           if (pending && Math.abs(pending.resetTs - resetTs) <= RESET_MATCH_TOLERANCE_MS) {
             confirmedResetShift = true;
@@ -850,7 +885,7 @@ export function createUsageStatsManager({
           prev.pendingResetShift = null;
         }
 
-        if (confirmedResetShift || fracJumpedUp || planChanged) {
+        if (confirmedResetShift || fracJumpedUp || expiredResetToFull || planChanged) {
           prev.pendingResetShift = null;
           upsertHistoryFromCycle(acct, prev, nowMs);
           acct.activeCycles[cycleKey] = createFreshCycle({
@@ -872,6 +907,17 @@ export function createUsageStatsManager({
           hadQuotaDrop = true;
         }
         bucketUpdates.push({ cycle: prev, clampedFrac, resetTime, resetTs, groupName });
+      }
+    }
+
+    // Archive and prune stale expired cycles missing from this snapshot so they cannot block pool rollover
+    for (const [cycleKey, cycle] of Object.entries(acct.activeCycles)) {
+      if (seenCycleKeys.has(cycleKey) || !cycle) continue;
+      if (cycle.resetTs > 0 && nowMs > cycle.resetTs + RESET_MATCH_TOLERANCE_MS) {
+        upsertHistoryFromCycle(acct, cycle, nowMs);
+        delete acct.activeCycles[cycleKey];
+        changed = true;
+        hadTransition = true;
       }
     }
 
@@ -946,12 +992,13 @@ export function createUsageStatsManager({
    *    - Drift override: if current cycle delta >= 15% and live cost est deviates > 25%
    *      (or current usedUsd already exceeds last actual by > 15%), switch to live est
    * 3. Never completed 100% -> 0%:
-   *    - Current cycle delta >= 1%: live est
-   *    - Else latest same-plan historical est with delta >= 10%
+   *    - Current cycle delta >= window threshold (5h: 10%, weekly: 5%): live est
+   *    - Else latest same-plan historical est meeting window threshold
    *    - Else none
    */
   function resolveBucketCapacity(acct, poolKey, win, currentPlanName = '', nowMs = Date.now()) {
     const rate = getExchangeRate();
+    const minDeltaFrac = minEstDeltaForWindow(win);
     const effPlan = String(currentPlanName || acct?.planName || '').trim();
     const cycleKey = `${poolKey}::${win}`;
     const rawCur = acct?.activeCycles?.[cycleKey] || null;
@@ -980,7 +1027,7 @@ export function createUsageStatsManager({
       : null;
 
     const curLiveEst =
-      cur && !cur.incomplete && curDelta >= MIN_EST_DELTA_FRAC && curUsedTokens > 0 && curUsedUsd > 0
+      cur && !cur.incomplete && curDelta >= minDeltaFrac && curUsedTokens > 0 && curUsedUsd > 0
         ? {
             usd: curUsedUsd / curDelta,
             cny: (curUsedUsd / curDelta) * rate,
@@ -1098,7 +1145,7 @@ export function createUsageStatsManager({
       };
     }
 
-    // Tier 3b: Latest high-confidence historical estimate (delta >= 10%)
+    // Tier 3b: Latest high-confidence historical estimate
     const latestHistEst =
       histList.find(
         (h) =>
@@ -1106,7 +1153,7 @@ export function createUsageStatsManager({
           h.window === win &&
           h.mode === 'est' &&
           !h.incomplete &&
-          Number(h.deltaFrac) >= MIN_HISTORY_EST_DELTA_FRAC &&
+          Number(h.deltaFrac) >= minDeltaFrac &&
           h.fullUsd > 0 &&
           h.fullTokens > 0 &&
           planMatches(h)
@@ -1208,7 +1255,6 @@ export function createUsageStatsManager({
         normEmail,
         planName: acct.planName || '',
       });
-      if (filterEmail && normEmail !== filterEmail) continue;
 
       const poolKeys = new Set(Array.isArray(acct.knownPools) ? acct.knownPools : []);
       for (const c of Object.values(acct.activeCycles || {})) {
@@ -1220,7 +1266,6 @@ export function createUsageStatsManager({
 
       for (const poolKey of poolKeys) {
         for (const win of ['5h', 'weekly']) {
-          if (filterWin !== 'all' && win !== filterWin) continue;
           const cap = resolveBucketCapacity(acct, poolKey, win, acct.planName, nowMs);
           if (cap.status === 'none' && !cap.currentUsed?.tokens) continue;
           summaries.push({
@@ -1236,7 +1281,9 @@ export function createUsageStatsManager({
         }
       }
 
-      // Include active in-progress cycles (not yet archived) at top of records for visibility
+      if (filterEmail && normEmail !== filterEmail) continue;
+
+      // Include active in-progress cycles (not yet archived) at top of records once delta reaches window threshold
       const archivedIds = new Set((acct.history || []).map((h) => h.id));
       for (const cycle of Object.values(acct.activeCycles || {})) {
         if (!cycle || archivedIds.has(cycle.id)) continue;
@@ -1244,11 +1291,19 @@ export function createUsageStatsManager({
         if (cycle.resetTs > 0 && cycle.resetTs < nowMs - 60_000) continue;
         const deltaFrac = Math.max(0, (Number(cycle.startFrac) || 0) - (Number(cycle.minFrac) || 0));
         const usedTokens = Number(cycle.usedTokens) || 0;
-        if (usedTokens <= 0 && deltaFrac < MIN_EST_DELTA_FRAC) continue;
         const usedUsd = Number(cycle.usedUsd) || 0;
-        const canEst = !cycle.incomplete && deltaFrac >= MIN_EST_DELTA_FRAC && usedTokens > 0 && usedUsd > 0;
-        const fullUsd = canEst ? usedUsd / deltaFrac : 0;
-        const fullTokens = canEst ? Math.round(usedTokens / deltaFrac) : 0;
+        const isActual = Boolean(
+          cycle.completedFull && cycle.startedFromFull && !cycle.incomplete && usedTokens > 0 && usedUsd > 0
+        );
+        if (
+          !isActual &&
+          (cycle.incomplete || deltaFrac < minEstDeltaForWindow(cycle.window) || usedTokens <= 0 || usedUsd <= 0)
+        ) {
+          continue;
+        }
+        const fullUsd = isActual ? usedUsd : usedUsd / deltaFrac;
+        const fullTokens = isActual ? usedTokens : Math.round(usedTokens / deltaFrac);
+        if (!Number.isFinite(fullUsd) || fullUsd <= 0 || !Number.isFinite(fullTokens) || fullTokens <= 0) continue;
         records.push({
           id: cycle.id,
           isActive: true,
@@ -1263,7 +1318,7 @@ export function createUsageStatsManager({
           startFrac: Number(cycle.startFrac) || 0,
           endFrac: Number(cycle.minFrac) || 0,
           deltaFrac,
-          mode: canEst ? 'est' : 'tracking',
+          mode: isActual ? 'actual' : 'est',
           incomplete: Boolean(cycle.incomplete),
           usedUsd,
           usedCny: usedUsd * rate,
@@ -1282,6 +1337,8 @@ export function createUsageStatsManager({
 
       for (const h of acct.history || []) {
         if (filterWin !== 'all' && h.window !== filterWin) continue;
+        const isActual = h.mode === 'actual' && !h.incomplete;
+        if (!isActual && (h.incomplete || Number(h.deltaFrac) < minEstDeltaForWindow(h.window))) continue;
         records.push({
           ...h,
           isActive: false,

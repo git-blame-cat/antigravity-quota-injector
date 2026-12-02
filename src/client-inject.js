@@ -361,9 +361,9 @@
     quotaColorTheme: (() => {
       try {
         const v = String(localStorage.getItem('aq_quota_color_theme_v1') || '').trim().toLowerCase();
-        return ['native', 'macos', 'slate-rose', 'morandi', 'mono-crit'].includes(v) ? v : 'macos';
+        return ['native', 'macos', 'slate-rose', 'morandi', 'mono-crit'].includes(v) ? v : 'native';
       } catch {
-        return 'macos';
+        return 'native';
       }
     })(),
     externalEditors: (() => {
@@ -525,6 +525,9 @@
       metric: 'cost',
       historyEmail: '',
       historyWindow: 'all',
+      historyOnlyActual: false,
+      historySortKey: '',
+      historySortDir: 'desc',
       historyLoading: false,
       historyRequestId: '',
       historyData: null,
@@ -1171,17 +1174,17 @@
         color: #f87171;
       }
       html,
-      html[data-aq-quota-theme="macos"],
-      [data-aq-quota-theme-opt="macos"] {
-        --aq-qc-ok: #248a3d;
-        --aq-qc-warn: #c96a00;
-        --aq-qc-crit: #d70015;
-      }
       html[data-aq-quota-theme="native"],
       [data-aq-quota-theme-opt="native"] {
         --aq-qc-ok: #27272a;
         --aq-qc-warn: #c26d18;
         --aq-qc-crit: #d14343;
+      }
+      html[data-aq-quota-theme="macos"],
+      [data-aq-quota-theme-opt="macos"] {
+        --aq-qc-ok: #248a3d;
+        --aq-qc-warn: #c96a00;
+        --aq-qc-crit: #d70015;
       }
       html[data-aq-quota-theme="slate-rose"],
       [data-aq-quota-theme-opt="slate-rose"] {
@@ -1202,19 +1205,19 @@
         --aq-qc-crit: #dc2626;
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="macos"],
-      html[data-aq-quota-theme="macos"] :is(body.dark, body.theme-dark),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="macos"] {
-        --aq-qc-ok: #30d158;
-        --aq-qc-warn: #ff9f0a;
-        --aq-qc-crit: #ff453a;
-      }
       :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="native"],
       html[data-aq-quota-theme="native"] :is(body.dark, body.theme-dark),
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="native"] {
         --aq-qc-ok: #e4e4e7;
         --aq-qc-warn: #f5b85b;
         --aq-qc-crit: #f27474;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="macos"],
+      html[data-aq-quota-theme="macos"] :is(body.dark, body.theme-dark),
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="macos"] {
+        --aq-qc-ok: #30d158;
+        --aq-qc-warn: #ff9f0a;
+        --aq-qc-crit: #ff453a;
       }
       :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="slate-rose"],
       html[data-aq-quota-theme="slate-rose"] :is(body.dark, body.theme-dark),
@@ -1873,6 +1876,30 @@
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-q-acct-hdr {
         color: #9697a3;
+      }
+      .aq-q-acct-hdr-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .aq-q-acct-hdr-div {
+        display: inline-block;
+        width: 1px;
+        height: 10px;
+        background: rgba(127, 127, 127, 0.26);
+        flex-shrink: 0;
+      }
+      .aq-q-acct-total {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 10.5px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: default;
       }
       .aq-q-acct-hdr-actions {
         display: inline-flex;
@@ -3032,12 +3059,20 @@
       .aq-us-acct-card.is-current {
         border-color: rgba(59, 130, 246, 0.32);
       }
+      .aq-us-acct-card.is-picked {
+        border-color: rgba(16, 185, 129, 0.48);
+        box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.16);
+      }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card {
         background: rgba(255, 255, 255, 0.028);
         border-color: rgba(255, 255, 255, 0.09);
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card.is-current {
         border-color: rgba(96, 165, 250, 0.36);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card.is-picked {
+        border-color: rgba(52, 211, 153, 0.48);
+        box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.18);
       }
       .aq-us-acct-hdr {
         display: flex;
@@ -3108,9 +3143,21 @@
         background: rgba(59, 130, 246, 0.12);
         color: #2563eb;
       }
+      .aq-us-picked-tag {
+        font-size: 9.5px;
+        font-weight: 600;
+        padding: 1.5px 6px;
+        border-radius: 9999px;
+        background: rgba(16, 185, 129, 0.13);
+        color: #059669;
+      }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-cur-tag {
         background: rgba(96, 165, 250, 0.18);
         color: #93c5fd;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-picked-tag {
+        background: rgba(52, 211, 153, 0.16);
+        color: #6ee7b7;
       }
       .aq-us-acct-body {
         padding: 10px 12px 11px;
@@ -3425,8 +3472,31 @@
       .aq-us-table td.is-num {
         text-align: right;
       }
+      .aq-us-table th.is-sortable {
+        cursor: pointer;
+        user-select: none;
+        transition: color 0.14s ease, background 0.14s ease;
+      }
+      .aq-us-table th.is-sortable:hover {
+        color: #18181b;
+      }
+      .aq-us-table th.is-sortable.is-sorted {
+        color: #18181b;
+        font-weight: 600;
+      }
+      .aq-us-sort-ind {
+        display: inline-block;
+        margin-left: 3px;
+        font-size: 8.5px;
+        line-height: 1;
+        opacity: 0.78;
+      }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-table th {
         color: #8c8c96;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-table th.is-sortable:hover,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-table th.is-sortable.is-sorted {
+        color: #f4f4f6;
       }
       .aq-us-table td {
         padding: 7px 8px;
@@ -7845,6 +7915,8 @@
     const acctList = Array.isArray(state.accounts) ? state.accounts : [];
     const canDragAcct = accountsSupported && acctList.length > 1 && !state.accountsBusy;
     const nowMs = Date.now();
+    const agg5h = [];
+    const aggWeekly = [];
     const acctRows = accountsSupported
       ? acctList
           .map((acct) => {
@@ -7852,6 +7924,19 @@
             const planLabel = (isCur && state.userProfile?.planName) || acct.planName || '';
             const gemQuotaSource = isCur && state.quotaData?.groups?.length ? state.quotaData : acct.quotaSnapshot;
             const gemStatus = resolveGeminiQuotaAvailability(gemQuotaSource, { isCurrent: isCur, nowMs });
+            const wkFrac = Number.isFinite(gemStatus.weeklyFrac) ? gemStatus.weeklyFrac : null;
+            const wkDepleted = wkFrac !== null && wkFrac < 0.015;
+            if (Number.isFinite(gemStatus.fiveHourFrac)) {
+              const eff5h = wkDepleted ? 0 : gemStatus.fiveHourFrac;
+              agg5h.push({
+                email: acct.email || '',
+                frac: eff5h,
+                clampedByWeekly: wkDepleted && gemStatus.fiveHourFrac >= 0.015,
+              });
+            }
+            if (wkFrac !== null) {
+              aggWeekly.push({ email: acct.email || '', frac: wkFrac });
+            }
             const confirming = state.pendingSwitchConfirmId === acct.id;
             const switchBtn = isCur
               ? '<span class="aq-q-active-tag">当前</span>'
@@ -7933,11 +8018,53 @@
       : batchEligibleCount > 0
         ? String(state.batchSummary?.note || '依次切换全部已订阅账号唤醒已开启开关的模型池')
         : String(state.batchSummary?.note || '暂无可唤醒的已订阅账号');
+    let totalQuotaHtml = '';
+    if (accountsSupported && (agg5h.length > 0 || aggWeekly.length > 0)) {
+      const avg5h = agg5h.length > 0 ? agg5h.reduce((s, x) => s + x.frac, 0) / agg5h.length : null;
+      const avgWk = aggWeekly.length > 0 ? aggWeekly.reduce((s, x) => s + x.frac, 0) / aggWeekly.length : null;
+      const toneClsOf = (f) => {
+        const lvl = quotaLevelClass(f);
+        return lvl === 'aq-lvl-crit' ? ' is-crit' : lvl === 'aq-lvl-warn' ? ' is-warn' : '';
+      };
+      const shortName = (em) => {
+        const s = String(em || '').trim();
+        const at = s.indexOf('@');
+        return at > 0 ? s.slice(0, at) : s || '账号';
+      };
+      const partsHtml = [];
+      const tipLines = [];
+      const acctCount = Math.max(agg5h.length, aggWeekly.length);
+      tipLines.push(
+        `${acctCount} 个账号 Gemini 总体剩余（${avg5h !== null && avgWk !== null ? '5h · 周' : avg5h !== null ? '5h' : '周'}）`
+      );
+      if (avg5h !== null) {
+        partsHtml.push(
+          `<span class="aq-q-acct-pct${toneClsOf(avg5h)}">${escapeHtml(formatRemainingPercent(avg5h))}</span>`
+        );
+        const detail5h = agg5h
+          .map((x) => `${shortName(x.email)} ${formatRemainingPercent(x.frac)}${x.clampedByWeekly ? '(周耗尽)' : ''}`)
+          .join(' / ');
+        tipLines.push(`5h 总体：${formatRemainingPercent(avg5h)}（${detail5h}）`);
+      }
+      if (avgWk !== null) {
+        partsHtml.push(
+          `<span class="aq-q-acct-pct${toneClsOf(avgWk)}">${escapeHtml(formatRemainingPercent(avgWk))}</span>`
+        );
+        const detailWk = aggWeekly
+          .map((x) => `${shortName(x.email)} ${formatRemainingPercent(x.frac)}`)
+          .join(' / ');
+        tipLines.push(`周总体：${formatRemainingPercent(avgWk)}（${detailWk}）`);
+      }
+      totalQuotaHtml = `<span class="aq-q-acct-hdr-div" aria-hidden="true"></span><span class="aq-q-acct-total" data-aq-acct-total="1" title="${escapeHtml(tipLines.join('\n'))}">${partsHtml.join('<span class="aq-q-acct-sep">·</span>')}</span>`;
+    }
     const disabledTipAttr = !accountsSupported ? ` title="${escapeHtml(unsupportedReason)}"` : '';
     const accountsHtml = `
       <div class="aq-q-accounts">
         <div class="aq-q-acct-hdr">
-          <span>账号切换</span>
+          <span class="aq-q-acct-hdr-left">
+            <span>账号切换</span>
+            ${totalQuotaHtml}
+          </span>
           <div class="aq-q-acct-hdr-actions">
             <button type="button" class="aq-qp-add-btn${batchActive || batchConfirming ? ' is-warn' : ''}" data-aq-batch-wake="1" title="${escapeHtml(batchBtnTitle)}" ${batchBtnDisabled ? 'disabled' : ''}>${batchBtnLabel}</button>
             <button type="button" class="aq-qp-add-btn${addConfirming ? ' is-warn' : ''}" data-aq-acct-add="1" ${!accountsSupported || state.accountsBusy ? 'disabled' : ''}${disabledTipAttr}>${addConfirming ? '确认重启' : '+ 登录新号'}</button>
@@ -10663,7 +10790,7 @@
 
   const QUOTA_COLOR_THEMES = [
     { id: 'native', label: '原生暖金' },
-    { id: 'macos', label: 'macOS 语义' },
+    { id: 'macos', label: '经典三色' },
     { id: 'slate-rose', label: '板岩玫红' },
     { id: 'morandi', label: '莫兰迪雾感' },
     { id: 'mono-crit', label: '极简灰阶' },
@@ -10671,7 +10798,7 @@
 
   function sanitizeClientQuotaColorTheme(raw) {
     const clean = String(raw || '').trim().toLowerCase();
-    return QUOTA_COLOR_THEMES.some((t) => t.id === clean) ? clean : 'macos';
+    return QUOTA_COLOR_THEMES.some((t) => t.id === clean) ? clean : 'native';
   }
 
   function applyQuotaColorThemeAttr(themeId = state.quotaColorTheme) {
@@ -11316,7 +11443,7 @@
           <span class="aq-us-badge is-tracking">待统计</span>
         </div>
         ${usedRow ? `<div class="aq-qcap-pop-rows" style="margin-bottom:5px">${usedRow}</div>` : ''}
-        <div class="aq-qcap-pop-note">周期内消耗 ≥1% 自动推算满额，从 100% 连续跑满至 0% 记为实测。</div>
+        <div class="aq-qcap-pop-note">周期内消耗 5h ≥10% / 周 ≥5% 自动推算满额，100%→0% 记为实测。</div>
         <div class="aq-qcap-pop-foot">点击查看账户历史额度</div>
       `;
     }
@@ -11527,8 +11654,6 @@
     const ok = sendUsageStatsAction({
       type: 'get-history',
       requestId: reqId,
-      email: us.historyEmail,
-      window: us.historyWindow,
     });
     if (!ok) {
       us.historyLoading = false;
@@ -11760,7 +11885,36 @@
           const nextWin = winBtn.getAttribute('data-aq-us-win') || 'all';
           if (us.historyWindow !== nextWin) {
             us.historyWindow = nextWin;
-            requestUsageStatsHistory();
+            if (us.historyData) renderUsageStatsModal();
+            else requestUsageStatsHistory();
+          }
+          return;
+        }
+        const modeBtn = ev.target?.closest?.('[data-aq-us-mode]');
+        if (modeBtn) {
+          const nextOnlyActual = modeBtn.getAttribute('data-aq-us-mode') === 'actual';
+          if (Boolean(us.historyOnlyActual) !== nextOnlyActual) {
+            us.historyOnlyActual = nextOnlyActual;
+            renderUsageStatsModal();
+          }
+          return;
+        }
+        const sortTh = ev.target?.closest?.('[data-aq-us-sort]');
+        if (sortTh) {
+          const key = sortTh.getAttribute('data-aq-us-sort') || '';
+          if (key) {
+            const defDir = key === 'account' || key === 'pool' || key === 'mode' ? 'asc' : 'desc';
+            const oppDir = defDir === 'desc' ? 'asc' : 'desc';
+            if (us.historySortKey !== key) {
+              us.historySortKey = key;
+              us.historySortDir = defDir;
+            } else if (us.historySortDir === defDir) {
+              us.historySortDir = oppDir;
+            } else {
+              us.historySortKey = '';
+              us.historySortDir = 'desc';
+            }
+            renderUsageStatsModal();
           }
           return;
         }
@@ -11768,7 +11922,8 @@
         if (pickEmailEl) {
           const picked = String(pickEmailEl.getAttribute('data-aq-us-pick-email') || '').trim().toLowerCase();
           us.historyEmail = us.historyEmail === picked ? '' : picked;
-          requestUsageStatsHistory();
+          if (us.historyData) renderUsageStatsModal();
+          else requestUsageStatsHistory();
           return;
         }
         const presetBtn = ev.target?.closest?.('[data-aq-us-preset]');
@@ -11801,8 +11956,6 @@
               requestId: reqId,
               email: recEmail,
               id,
-              filterEmail: us.historyEmail,
-              filterWindow: us.historyWindow,
             });
           }
         }
@@ -11811,7 +11964,8 @@
         ev.stopPropagation();
         if (ev.target?.matches?.('[data-aq-us-email-select]')) {
           us.historyEmail = String(ev.target.value || '').trim().toLowerCase();
-          requestUsageStatsHistory();
+          if (us.historyData) renderUsageStatsModal();
+          else requestUsageStatsHistory();
         } else if (ev.target?.matches?.('[data-aq-us-date-start]')) {
           us.customStartDate = String(ev.target.value || '');
           if (us.usagePreset === 'custom') requestUsageStatsTimeRange();
@@ -11885,12 +12039,22 @@
           `<button type="button" class="aq-us-pill${us.historyWindow === val ? ' is-active' : ''}" data-aq-us-win="${val}">${lbl}</button>`
       )
       .join('');
+    const modePills = [
+      ['all', '全部类型'],
+      ['actual', '只看实测'],
+    ]
+      .map(
+        ([val, lbl]) =>
+          `<button type="button" class="aq-us-pill${(val === 'actual') === Boolean(us.historyOnlyActual) ? ' is-active' : ''}" data-aq-us-mode="${val}">${lbl}</button>`
+      )
+      .join('');
 
     const toolbarHtml = `
       <div class="aq-us-toolbar">
         <div class="aq-us-filter-group">
           <select class="aq-us-select" data-aq-us-email-select="1" aria-label="按账号筛选">${emailOptions}</select>
           <div class="aq-us-pills">${winPills}</div>
+          <div class="aq-us-pills">${modePills}</div>
         </div>
         <span class="aq-us-sec-sub"><span class="aq-qcap-dot"></span>实测（100%→0%） · 推算（按成本占比折算，金额为主标尺）</span>
       </div>
@@ -11904,8 +12068,65 @@
     }
 
     const summaries = Array.isArray(data?.summaries) ? data.summaries : [];
-    const records = Array.isArray(data?.records) ? data.records : [];
+    const rawRecords = Array.isArray(data?.records) ? data.records : [];
+    const filteredRecords = rawRecords.filter((r) => {
+      if (!r) return false;
+      if (us.historyEmail && String(r.normEmail || r.email || '').trim().toLowerCase() !== us.historyEmail) {
+        return false;
+      }
+      if (us.historyWindow !== 'all' && r.window !== us.historyWindow) return false;
+      if (us.historyOnlyActual && r.mode !== 'actual') return false;
+      return true;
+    });
     const activeNormEmail = String(resolveActiveAccountEmail() || '').trim().toLowerCase();
+    const isCurActiveRow = (r) =>
+      Boolean(
+        r?.isActive &&
+          activeNormEmail &&
+          String(r.normEmail || r.email || '')
+            .trim()
+            .toLowerCase() === activeNormEmail
+      );
+    const sortKey = us.historySortKey || '';
+    const sortDir = us.historySortDir === 'asc' ? 'asc' : 'desc';
+    const records = sortKey
+      ? [...filteredRecords].sort((a, b) => {
+          let cmp = 0;
+          if (sortKey === 'time') {
+            cmp = (Number(a.endTs || a.startTs) || 0) - (Number(b.endTs || b.startTs) || 0);
+          } else if (sortKey === 'account') {
+            cmp = String(a.email || '').localeCompare(String(b.email || ''));
+          } else if (sortKey === 'pool') {
+            const la = `${shortMatrixPoolLabel(a.poolKey, a.groupName)} ${a.window === '5h' ? '0' : '1'}`;
+            const lb = `${shortMatrixPoolLabel(b.poolKey, b.groupName)} ${b.window === '5h' ? '0' : '1'}`;
+            cmp = la.localeCompare(lb);
+          } else if (sortKey === 'mode') {
+            const rank = (r) =>
+              r.mode === 'actual' ? 0 : isCurActiveRow(r) ? 1 : r.isActive ? 2 : r.mode === 'est' ? 3 : 4;
+            cmp = rank(a) - rank(b);
+          } else if (sortKey === 'delta') {
+            cmp = (Number(a.deltaFrac) || 0) - (Number(b.deltaFrac) || 0);
+          } else if (sortKey === 'used') {
+            cmp = (Number(a.usedUsd) || 0) - (Number(b.usedUsd) || 0);
+          } else if (sortKey === 'fullUsd') {
+            cmp = (Number(a.fullUsd) || 0) - (Number(b.fullUsd) || 0);
+          } else if (sortKey === 'fullTokens') {
+            cmp = (Number(a.fullTokens) || 0) - (Number(b.fullTokens) || 0);
+          } else if (sortKey === 'cache') {
+            cmp = (Number(a.cacheHitRate) || 0) - (Number(b.cacheHitRate) || 0);
+          }
+          if (cmp === 0) {
+            cmp = (Number(b.endTs || b.startTs) || 0) - (Number(a.endTs || a.startTs) || 0);
+            return cmp;
+          }
+          return sortDir === 'asc' ? cmp : -cmp;
+        })
+      : [...filteredRecords].sort((a, b) => {
+          const ca = isCurActiveRow(a);
+          const cb = isCurActiveRow(b);
+          if (ca !== cb) return ca ? -1 : 1;
+          return (Number(b.endTs || b.startTs) || 0) - (Number(a.endTs || a.startTs) || 0);
+        });
     const savedOrder = new Map();
     (Array.isArray(state.accounts) ? state.accounts : []).forEach((a, idx) => {
       const n = String(a?.email || '').trim().toLowerCase();
@@ -11916,6 +12137,7 @@
     const accountGroups = new Map();
     for (let i = 0; i < summaries.length; i++) {
       const s = summaries[i];
+      if (s.poolKey === 'third_party') continue;
       const norm = String(s.normEmail || s.email || '').trim().toLowerCase();
       if (!norm) continue;
       let ag = accountGroups.get(norm);
@@ -11984,7 +12206,9 @@
                             : '追踪中';
                       const mainMoney = s.status === 'none' ? '—' : moneyOf(s.fullCny, s.fullUsd);
                       const mainTok =
-                        s.status === 'none' ? '待消耗 ≥1%' : `参考 ${formatCompactTokensShort(s.fullTokens)}`;
+                        s.status === 'none'
+                          ? `待消耗 ≥${s.window === 'weekly' ? '5%' : '10%'}`
+                          : `参考 ${formatCompactTokensShort(s.fullTokens)}`;
                       const subBits = [];
                       if (s.currentUsed && s.currentUsed.tokens > 0) {
                         subBits.push(`已用 ${moneyOf(s.currentUsed.cny, s.currentUsed.usd)}`);
@@ -12021,9 +12245,10 @@
                   `;
                 })
                 .join('');
-              const pickHint = us.historyEmail === ag.normEmail ? '点击恢复查看全部账号' : '点击仅查看该账号记录';
+              const isPicked = Boolean(us.historyEmail && us.historyEmail === ag.normEmail);
+              const pickHint = isPicked ? '点击恢复查看全部账号' : '点击仅查看该账号记录';
               return `
-                <div class="aq-us-acct-card${ag.isCurrent ? ' is-current' : ''}">
+                <div class="aq-us-acct-card${ag.isCurrent ? ' is-current' : ''}${isPicked ? ' is-picked' : ''}">
                   <div class="aq-us-acct-hdr" data-aq-us-pick-email="${escapeHtml(ag.normEmail)}" title="${pickHint}">
                     <span class="aq-us-acct-id">
                       <span class="aq-us-acct-dot" aria-hidden="true"></span>
@@ -12031,6 +12256,7 @@
                     </span>
                     <span class="aq-us-acct-tags">
                       ${ag.planName ? `<span class="aq-qp-badge">${escapeHtml(ag.planName)}</span>` : ''}
+                      ${isPicked ? '<span class="aq-us-picked-tag">已筛选</span>' : ''}
                       ${ag.isCurrent ? '<span class="aq-us-cur-tag">当前</span>' : ''}
                     </span>
                   </div>
@@ -12042,6 +12268,13 @@
         : '';
 
     const hasDeletable = records.some((r) => !r.isActive);
+    const renderSortTh = (key, label, isNum = false) => {
+      const isSorted = sortKey === key;
+      const cls = `is-sortable${isNum ? ' is-num' : ''}${isSorted ? ' is-sorted' : ''}`;
+      const ind = isSorted ? `<span class="aq-us-sort-ind" aria-hidden="true">${sortDir === 'asc' ? '▲' : '▼'}</span>` : '';
+      const ariaSort = isSorted ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none';
+      return `<th class="${cls}" data-aq-us-sort="${key}" aria-sort="${ariaSort}" title="点击按${label}排序">${label}${ind}</th>`;
+    };
     const tableBodyHtml =
       records.length > 0
         ? `
@@ -12049,15 +12282,15 @@
             <table class="aq-us-table">
               <thead>
                 <tr>
-                  <th>周期时间</th>
-                  <th>账号 / 套餐</th>
-                  <th>池 / 窗口</th>
-                  <th>类型</th>
-                  <th>消耗区间</th>
-                  <th class="is-num">已用</th>
-                  <th class="is-num">满额金额</th>
-                  <th class="is-num">参考 Token</th>
-                  <th class="is-num">缓存</th>
+                  ${renderSortTh('time', '周期时间')}
+                  ${renderSortTh('account', '账号 / 套餐')}
+                  ${renderSortTh('pool', '池 / 窗口')}
+                  ${renderSortTh('mode', '类型')}
+                  ${renderSortTh('delta', '消耗区间')}
+                  ${renderSortTh('used', '已用', true)}
+                  ${renderSortTh('fullUsd', '满额金额', true)}
+                  ${renderSortTh('fullTokens', '参考 Token', true)}
+                  ${renderSortTh('cache', '缓存', true)}
                   ${hasDeletable ? '<th style="width:24px;padding:4px 6px 4px 2px"></th>' : ''}
                 </tr>
               </thead>
@@ -12066,13 +12299,26 @@
                   .map((r) => {
                     const isActual = r.mode === 'actual';
                     const isTrack = r.mode === 'tracking';
-                    const badgeCls = isActual ? 'is-actual' : isTrack ? 'is-tracking' : 'is-est';
-                    const badgeText = r.isActive
-                      ? isTrack
-                        ? '进行中'
-                        : '进行中·推算'
-                      : isActual
-                        ? '实测'
+                    const isCurActive = isCurActiveRow(r);
+                    const badgeCls = isActual
+                      ? 'is-actual'
+                      : r.isActive
+                        ? isCurActive && !isTrack
+                          ? 'is-est'
+                          : 'is-tracking'
+                        : isTrack
+                          ? 'is-tracking'
+                          : 'is-est';
+                    const badgeText = isActual
+                      ? '实测'
+                      : r.isActive
+                        ? isCurActive
+                          ? isTrack
+                            ? '进行中'
+                            : '进行中·推算'
+                          : isTrack
+                            ? '未重置'
+                            : '未重置·推算'
                         : '推算';
                     const spanStr = `${Math.round((Number(r.startFrac) || 0) * 100)}% → ${Math.round((Number(r.endFrac) || 0) * 100)}%`;
                     const usedStr = `${moneyOf(r.usedCny, r.usedUsd)} · ${formatCompactTokensShort(r.usedTokens)}`;
@@ -12106,9 +12352,11 @@
             </table>
           </div>
         `
-        : `<div class="aq-us-empty">
+        : (us.historyOnlyActual || us.historyEmail || us.historyWindow !== 'all') && rawRecords.length > 0
+          ? `<div class="aq-us-empty">当前筛选条件下暂无${us.historyOnlyActual ? ' 100%→0% 实测' : ''}周期记录，可调整筛选条件查看。</div>`
+          : `<div class="aq-us-empty">
             暂无账户额度周期记录。<br/>
-            注入器会自动追踪当前登录账号的实时消耗：周期内消耗达到 <strong>1%</strong> 即生成<strong>推算</strong>满额，从 <strong>100% 连续用至 0%</strong> 自动记录为官方<strong>实测</strong>并归档至此处。
+            注入器会自动追踪当前登录账号的实时消耗：周期内消耗达到 <strong>5h 10% / 周 5%</strong> 即生成<strong>推算</strong>满额，从 <strong>100% 连续用至 0%</strong> 自动记录为官方<strong>实测</strong>并归档至此处。
           </div>`;
 
     return `

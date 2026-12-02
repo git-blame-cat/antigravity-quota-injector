@@ -37,19 +37,19 @@ function modelEntry(provider, short, long = null) {
 }
 
 /**
- * Official standard API USD rates per 1M tokens, checked 2026-11-19:
+ * Official standard API USD rates per 1M tokens, checked 2026-12-02:
  * - Google Gemini API / Vertex AI Global: https://ai.google.dev/gemini-api/docs/pricing
  * - Anthropic Claude API: https://docs.anthropic.com/en/docs/about-claude/pricing
  * - Google Cloud Vertex AI MaaS (GPT-OSS 120B): https://cloud.google.com/vertex-ai/generative-ai/pricing
  *
- * Introductory rates published for Nov–Dec 2026:
- * - Gemini 4 Carbon & Argon: $2.00 input / $0.10 cache read / $10.00 output (through 2026-11-30)
- * - Gemini 3.8 Flash & 3.7 Flash: $0.75 input / $0.075 cache read / $3.75 output (through 2026-12-31)
+ * Pricing notes (as of 2026-12-02):
+ * - Gemini 4 Carbon & Argon: standard rate $4.00 input / $0.20 cache read / $20.00 output (effective 2026-12-01 after Nov 30 intro ended)
+ * - Gemini 3.8 Flash & 3.7 Flash: introductory $0.75 input / $0.075 cache read / $3.75 output (through 2026-12-31; doubles Jan 1, 2027)
  */
 export const MODEL_PRICES = Object.freeze({
   'gemini-4-neon': modelEntry('google', priceTier(3.0, 0.15, 15.0)),
-  'gemini-4-carbon': modelEntry('google', priceTier(2.0, 0.1, 10.0)),
-  'gemini-4-argon': modelEntry('google', priceTier(2.0, 0.1, 10.0)),
+  'gemini-4-carbon': modelEntry('google', priceTier(4.0, 0.2, 20.0)),
+  'gemini-4-argon': modelEntry('google', priceTier(4.0, 0.2, 20.0)),
   'gemini-4-hydrogen': modelEntry('google', priceTier(1.5, 0.075, 7.5)),
   'gemini-3.8-flash': modelEntry('google', priceTier(0.75, 0.075, 3.75)),
   'gemini-3.7-flash': modelEntry('google', priceTier(0.75, 0.075, 3.75)),

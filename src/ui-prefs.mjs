@@ -38,7 +38,7 @@ export const VALID_FILE_OPEN_DEFAULTS = new Set([
   'system-text',
 ]);
 
-export const DEFAULT_QUOTA_COLOR_THEME = 'macos';
+export const DEFAULT_QUOTA_COLOR_THEME = 'native';
 export const VALID_QUOTA_COLOR_THEMES = new Set([
   'native',
   'macos',
