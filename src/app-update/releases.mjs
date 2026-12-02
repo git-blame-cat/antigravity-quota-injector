@@ -1,6 +1,6 @@
 import { compareVersions } from '../single-instance.mjs';
 
-export const GITHUB_REPOSITORY = 'zzw6776/antigravity-quota-injector';
+export const GITHUB_REPOSITORY = 'git-blame-cat/antigravity-quota-injector';
 export const UPDATE_MANIFEST_URL = `https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.json`;
 export const RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100`;
 export const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPOSITORY}/releases`;

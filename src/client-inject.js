@@ -123,6 +123,18 @@
     quotaPendingForce: false,
     quotaDebounceTimer: null,
     quotaError: '',
+    quotaCompatBrokenReason: '',
+    hostCompatBackend: {
+      hostVersion: '',
+      lastOkHostVersion: '',
+      dismissedSig: '',
+      dbSchema: null,
+    },
+    compatReport: null,
+    compatCheckTimer: null,
+    compatConfirmTimer: null,
+    compatCopiedUntil: 0,
+    compatCopyTimer: null,
     selectedModelLabel: '',
     renderRaf: 0,
     renderDirty: {
@@ -151,6 +163,8 @@
     observedFooterBox: null,
     footerResizeObserver: null,
     observedResizeFooter: null,
+    slimScrollState: null,
+    suppressSlimScrollUntil: 0,
     chipResizeRaf: 0,
     turnTooltipAnchor: null,
     turnTooltipShowTimer: null,
@@ -245,10 +259,17 @@
     wasComposerBusy: false,
     clientModelConfigs: [],
     acctDrag: null,
-    keepAliveState: { accountId: '', pools: {} },
+    keepAliveState: { accountId: '', pools: {}, pendingDeletes: [], hiddenCascadeIds: [] },
     keepAliveClaims: new Map(),
     keepAliveDeadlineTimer: null,
+    keepAliveCleanupRunning: false,
+    keepAliveAutoSweepRunning: false,
+    keepAliveAutoSweepPending: false,
     keepAliveRunningPools: new Set(),
+    keepAliveResetJitterByTs: new Map(),
+    keepAlivePoolWakeAfterByKey: new Map(),
+    lastKeepAlivePrompt: '',
+    activeKeepAliveCids: new Set(),
     hiddenKeepAliveCids: new Set(),
     localViewedAtById: Object.create(null),
     localUserInputAtById: Object.create(null),
@@ -300,6 +321,13 @@
     detachedNavTimer: null,
     detachedNavEarlyTimer: null,
     nativeRouter: null,
+    nativeReduxStore: null,
+    reduxUnsubscribe: null,
+    reduxSyncTimer: null,
+    lastReduxSummariesRef: null,
+    lastReduxExtSummariesRef: null,
+    lastReduxProjectsRef: null,
+    hasReduxTrajSource: false,
     detachedCascadeIds: new Set(),
     titlebarDetachBtnEl: null,
     titlebarDetachSig: '',
@@ -488,6 +516,34 @@
     keySettingsSaving: false,
     keySettingsRequestId: '',
     keySettingsTimer: null,
+    qcapTooltipTimer: null,
+    quotaSummary: null,
+    usageStats: {
+      open: false,
+      tab: 'history',
+      currency: 'cny',
+      metric: 'cost',
+      historyEmail: '',
+      historyWindow: 'all',
+      historyLoading: false,
+      historyRequestId: '',
+      historyData: null,
+      historyError: '',
+      usagePreset: '7d',
+      customStartDate: '',
+      customEndDate: '',
+      usageLoading: false,
+      usageRequestId: '',
+      usageData: null,
+      usageError: '',
+      historyCardsHeight: 0,
+      dialogWidth: 0,
+      dialogHeight: 0,
+      dialogOffsetX: 0,
+      dialogOffsetY: 0,
+    },
+    usageStatsDrag: null,
+    modalSlimScrollState: null,
     thinkingTranslate: {
       cascadeId: '',
       turnKey: '',
@@ -513,6 +569,8 @@
       cardParts: null,
       hostEl: null,
     },
+    patchedMentionProviders: new WeakSet(),
+    mentionProviderRestores: [],
   };
 
   function isInstanceAlive() {
@@ -1081,7 +1139,9 @@
         background: var(--secondary, rgba(127, 127, 127, 0.1));
       }
       #aq-quota-chip[data-mode="ring"] .aq-update-dot,
-      #aq-quota-chip[data-mode="single"] .aq-update-dot {
+      #aq-quota-chip[data-mode="single"] .aq-update-dot,
+      #aq-quota-chip[data-mode="ring"] .aq-compat-dot,
+      #aq-quota-chip[data-mode="single"] .aq-compat-dot {
         position: absolute;
         top: 3px;
         right: 3px;
@@ -1338,7 +1398,6 @@
         max-height: 240px;
         overflow-x: hidden;
         overflow-y: auto;
-        scrollbar-gutter: stable;
       }
       .aq-tt-req-hdr {
         display: grid;
@@ -2258,6 +2317,130 @@
         margin-left: 2px;
         flex-shrink: 0;
       }
+      .aq-compat-dot {
+        display: inline-block;
+        width: 6.5px;
+        height: 6.5px;
+        border-radius: 9999px;
+        background: #d97706;
+        box-shadow: 0 0 0 1.5px rgba(217, 119, 6, 0.22);
+        margin-left: 3px;
+        flex-shrink: 0;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-compat-dot {
+        background: #fbbf24;
+        box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.28);
+      }
+      .aq-compat-banner {
+        margin: 0 0 8px;
+        padding: 7px 8.5px;
+        border-radius: 8px;
+        background: rgba(245, 158, 11, 0.09);
+        border: 1px solid rgba(217, 119, 6, 0.28);
+        color: #92400e;
+        font-size: 11px;
+        line-height: 1.4;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-compat-banner {
+        background: rgba(245, 158, 11, 0.13);
+        border-color: rgba(251, 191, 36, 0.3);
+        color: #fde68a;
+      }
+      .aq-compat-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-weight: 600;
+      }
+      .aq-compat-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .aq-compat-btn {
+        appearance: none;
+        border: 1px solid rgba(217, 119, 6, 0.32);
+        background: rgba(255, 255, 255, 0.55);
+        color: inherit;
+        font: inherit;
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 1.2;
+        padding: 2px 5.5px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      .aq-compat-btn:hover {
+        background: rgba(255, 255, 255, 0.85);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-compat-btn {
+        border-color: rgba(251, 191, 36, 0.32);
+        background: rgba(255, 255, 255, 0.08);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-compat-btn:hover {
+        background: rgba(255, 255, 255, 0.15);
+      }
+      .aq-compat-list {
+        margin: 4px 0 0;
+        padding-left: 14px;
+        font-size: 10.5px;
+        opacity: 0.94;
+      }
+      .aq-compat-list li + li {
+        margin-top: 1.5px;
+      }
+      #aq-compat-fallback-pill {
+        position: fixed;
+        right: 14px;
+        bottom: 14px;
+        z-index: 2147483646;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: min(360px, calc(100vw - 28px));
+        padding: 6px 9px;
+        border-radius: 9999px;
+        background: #fffbeb;
+        color: #92400e;
+        border: 1px solid rgba(217, 119, 6, 0.38);
+        box-shadow: 0 8px 22px rgba(15, 23, 42, 0.16);
+        font: 500 11.5px/1.3 var(--font-sans, ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif);
+        user-select: none;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) #aq-compat-fallback-pill {
+        background: #292112;
+        color: #fde68a;
+        border-color: rgba(251, 191, 36, 0.36);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+      }
+      #aq-compat-fallback-pill .aq-compat-fb-copy {
+        appearance: none;
+        border: 0;
+        padding: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #aq-compat-fallback-pill .aq-compat-fb-close {
+        appearance: none;
+        border: 0;
+        padding: 1px 3px;
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        opacity: 0.72;
+        cursor: pointer;
+        line-height: 1;
+      }
+      #aq-compat-fallback-pill .aq-compat-fb-close:hover {
+        opacity: 1;
+      }
       .aq-q-update {
         margin-top: 5px;
         display: flex;
@@ -2267,11 +2450,16 @@
         gap: 4px 10px;
         font-size: 10px;
       }
+      .aq-q-foot-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        margin-right: auto;
+      }
       .aq-key-settings-btn {
         appearance: none;
         border: 0;
         padding: 2px 3px;
-        margin-right: auto;
         border-radius: 4px;
         background: transparent;
         color: #a1a1aa;
@@ -2297,6 +2485,1007 @@
         width: 11px;
         height: 11px;
         flex-shrink: 0;
+      }
+
+      /* D4 Independent Official-Quota Matrix inside both tooltips */
+      .aq-qcap-sec {
+        margin-top: 2px;
+        padding: 7.5px 2px 6px;
+        border-top: 1px solid rgba(127, 127, 127, 0.12);
+      }
+      .aq-qcap-hdr {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 4px;
+      }
+      .aq-qcap-title {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: inherit;
+        cursor: pointer;
+      }
+      .aq-qcap-title:hover {
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .aq-qcap-legend {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 9.5px;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-legend {
+        color: #8c8c96;
+      }
+      .aq-qcap-dot {
+        display: inline-block;
+        width: 4.5px;
+        height: 4.5px;
+        border-radius: 9999px;
+        background: #10b981;
+        vertical-align: middle;
+        margin-right: 2.5px;
+        transform: translateY(-0.5px);
+      }
+      .aq-qcap-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      .aq-qcap-table th {
+        font-size: 9.5px;
+        font-weight: 500;
+        color: #71717a;
+        padding: 0 0 2.5px;
+        text-align: right;
+      }
+      .aq-qcap-table th:first-child {
+        text-align: left;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-table th {
+        color: #8c8c96;
+      }
+      .aq-qcap-table td {
+        padding: 2px 0;
+        text-align: right;
+        white-space: nowrap;
+      }
+      .aq-qcap-table td:first-child {
+        text-align: left;
+        font-weight: 500;
+        color: #52525b;
+        max-width: 78px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-table td:first-child {
+        color: #c4c4cc;
+      }
+      .aq-qcap-cell {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 2.5px;
+        padding: 0 3px;
+        margin: 0 -3px;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: background-color 0.12s ease;
+      }
+      .aq-qcap-cell:hover {
+        background: rgba(15, 23, 42, 0.055);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-cell:hover {
+        background: rgba(255, 255, 255, 0.075);
+      }
+      .aq-qcap-m {
+        font-weight: 550;
+        color: #18181b;
+      }
+      .aq-qcap-m.is-est {
+        font-weight: 500;
+        color: #52525b;
+      }
+      .aq-qcap-m.is-drift {
+        font-weight: 550;
+        color: #c27803;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-m {
+        color: #f4f4f6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-m.is-est {
+        color: #c4c4cc;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-m.is-drift {
+        color: #fbbf24;
+      }
+      .aq-qcap-t {
+        font-size: 9.5px;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-t {
+        color: #8c8c96;
+      }
+      .aq-qcap-none {
+        color: #a1a1aa;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-none {
+        color: #52525b;
+      }
+
+      /* Fast structured hover popover for D4 official-quota matrix cells */
+      #aq-qcap-tooltip {
+        width: 242px;
+        max-width: min(260px, calc(100vw - 20px));
+        padding: 10px 11px 9px;
+        border-radius: 10px;
+        background: #ffffff;
+        color: #18181b;
+        border: 1px solid rgba(15, 23, 42, 0.1);
+        box-shadow: 0 14px 34px -8px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.06);
+        z-index: 2147483647;
+        pointer-events: none;
+        font-variant-numeric: tabular-nums;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) #aq-qcap-tooltip {
+        background: #1e1f26;
+        color: #f4f4f6;
+        border-color: rgba(255, 255, 255, 0.12);
+        box-shadow: 0 18px 42px -8px rgba(0, 0, 0, 0.7), 0 3px 12px rgba(0, 0, 0, 0.4);
+      }
+      .aq-qcap-pop-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-bottom: 6px;
+        margin-bottom: 6px;
+        border-bottom: 1px solid rgba(127, 127, 127, 0.14);
+      }
+      .aq-qcap-pop-title {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .aq-qcap-pop-rows {
+        display: grid;
+        gap: 4px;
+      }
+      .aq-qcap-pop-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 10.5px;
+        line-height: 1.35;
+      }
+      .aq-qcap-pop-lbl {
+        color: #71717a;
+        flex-shrink: 0;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-pop-lbl {
+        color: #9697a3;
+      }
+      .aq-qcap-pop-val {
+        text-align: right;
+        font-weight: 500;
+        color: inherit;
+        white-space: nowrap;
+      }
+      .aq-qcap-pop-val strong {
+        font-weight: 650;
+      }
+      .aq-qcap-pop-sub {
+        color: #71717a;
+        font-weight: 400;
+        font-size: 10px;
+        margin-left: 3px;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-pop-sub {
+        color: #8c8c96;
+      }
+      .aq-qcap-pop-note {
+        font-size: 10px;
+        line-height: 1.45;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-pop-note {
+        color: #9697a3;
+      }
+      .aq-qcap-pop-foot {
+        margin-top: 7px;
+        padding-top: 6px;
+        border-top: 1px solid rgba(127, 127, 127, 0.12);
+        font-size: 9.5px;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qcap-pop-foot {
+        color: #8c8c96;
+      }
+
+      /* 2A Dual-Tab Usage Stats & Account Quota History Modal */
+      #aq-usage-stats-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        background: rgba(0, 0, 0, 0.34);
+        backdrop-filter: blur(2px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      }
+      .aq-us-dialog {
+        position: relative;
+        width: min(880px, calc(100vw - 32px));
+        height: min(86vh, 740px);
+        max-height: min(86vh, 740px);
+        max-width: calc(100vw - 24px);
+        border-radius: 14px;
+        background: #ffffff;
+        color: #18181b;
+        border: 1px solid rgba(15, 23, 42, 0.1);
+        box-shadow: 0 24px 60px -12px rgba(15, 23, 42, 0.25);
+        display: flex;
+        flex-direction: column;
+        overflow: visible;
+        font-size: 12px;
+      }
+      .aq-us-hdr {
+        cursor: grab;
+        user-select: none;
+        border-radius: 13px 13px 0 0;
+      }
+      .aq-us-hdr:active {
+        cursor: grabbing;
+      }
+      .aq-us-dlg-resizer {
+        position: absolute;
+        z-index: 6;
+      }
+      .aq-us-dlg-resizer.is-n {
+        left: 14px;
+        right: 14px;
+        top: -5px;
+        height: 9px;
+        cursor: ns-resize;
+      }
+      .aq-us-dlg-resizer.is-s {
+        left: 14px;
+        right: 14px;
+        bottom: -5px;
+        height: 9px;
+        cursor: ns-resize;
+      }
+      .aq-us-dlg-resizer.is-w {
+        top: 14px;
+        bottom: 14px;
+        left: -5px;
+        width: 9px;
+        cursor: ew-resize;
+      }
+      .aq-us-dlg-resizer.is-e {
+        top: 14px;
+        bottom: 14px;
+        right: -5px;
+        width: 9px;
+        cursor: ew-resize;
+      }
+      .aq-us-dlg-resizer.is-nw,
+      .aq-us-dlg-resizer.is-ne,
+      .aq-us-dlg-resizer.is-sw,
+      .aq-us-dlg-resizer.is-se {
+        width: 20px;
+        height: 20px;
+      }
+      .aq-us-dlg-resizer.is-nw {
+        left: -6px;
+        top: -6px;
+        cursor: nwse-resize;
+      }
+      .aq-us-dlg-resizer.is-ne {
+        right: -6px;
+        top: -6px;
+        cursor: nesw-resize;
+      }
+      .aq-us-dlg-resizer.is-sw {
+        left: -6px;
+        bottom: -6px;
+        cursor: nesw-resize;
+      }
+      .aq-us-dlg-resizer.is-se {
+        right: -6px;
+        bottom: -6px;
+        cursor: nwse-resize;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-dialog {
+        background: #191a20;
+        color: #f4f4f6;
+        border-color: rgba(255, 255, 255, 0.11);
+        box-shadow: 0 28px 70px -12px rgba(0, 0, 0, 0.72);
+      }
+      .aq-us-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 13px 16px;
+        border-bottom: 1px solid rgba(127, 127, 127, 0.14);
+        flex-shrink: 0;
+      }
+      .aq-us-hdr-left {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+      }
+      .aq-us-title {
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: -0.015em;
+        white-space: nowrap;
+      }
+      .aq-us-tabs {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.055);
+        gap: 2px;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-tabs {
+        background: rgba(255, 255, 255, 0.07);
+      }
+      .aq-us-tab {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: #71717a;
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        padding: 4px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+        white-space: nowrap;
+      }
+      .aq-us-tab:hover {
+        color: #18181b;
+      }
+      .aq-us-tab.is-active {
+        background: #ffffff;
+        color: #18181b;
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-tab {
+        color: #9697a3;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-tab:hover {
+        color: #f4f4f6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-tab.is-active {
+        background: rgba(255, 255, 255, 0.13);
+        color: #f4f4f6;
+        box-shadow: none;
+      }
+      .aq-us-hdr-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .aq-us-icon-btn {
+        appearance: none;
+        border: 1px solid rgba(127, 127, 127, 0.18);
+        background: transparent;
+        color: #71717a;
+        font: inherit;
+        font-size: 11px;
+        height: 26px;
+        padding: 0 8px;
+        border-radius: 6px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        transition: all 0.12s ease;
+      }
+      .aq-us-icon-btn:hover {
+        color: #18181b;
+        background: rgba(15, 23, 42, 0.05);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-icon-btn {
+        color: #9697a3;
+        border-color: rgba(255, 255, 255, 0.12);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-icon-btn:hover {
+        color: #f4f4f6;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .aq-us-close {
+        width: 26px;
+        padding: 0;
+        font-size: 15px;
+        border: 0;
+      }
+      .aq-us-body {
+        padding: 14px 16px 16px;
+        overflow: hidden;
+        border-radius: 0 0 13px 13px;
+        min-height: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .aq-us-body > *:not(.is-history-sec) {
+        flex-shrink: 0;
+      }
+      .aq-us-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 10px;
+      }
+      .aq-us-filter-group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .aq-us-select,
+      .aq-us-date {
+        height: 27px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(127, 127, 127, 0.24);
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-size: 11.5px;
+        outline: none;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-select,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-date {
+        background: #23242c;
+        border-color: rgba(255, 255, 255, 0.13);
+        color-scheme: dark;
+      }
+      .aq-us-pills {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: 7px;
+        background: rgba(15, 23, 42, 0.05);
+        gap: 2px;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-pills {
+        background: rgba(255, 255, 255, 0.065);
+      }
+      .aq-us-pill {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: #71717a;
+        font: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        padding: 3.5px 9px;
+        border-radius: 5px;
+        cursor: pointer;
+        transition: all 0.12s ease;
+        white-space: nowrap;
+      }
+      .aq-us-pill:hover {
+        color: #18181b;
+      }
+      .aq-us-pill.is-active {
+        background: #ffffff;
+        color: #18181b;
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-pill {
+        color: #9697a3;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-pill:hover {
+        color: #f4f4f6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-pill.is-active {
+        background: rgba(255, 255, 255, 0.13);
+        color: #f4f4f6;
+        box-shadow: none;
+      }
+
+      /* Summary & KPI cards */
+      .aq-us-grid-4 {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, min(204px, 100%));
+        gap: 10px;
+      }
+      .aq-us-grid-cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, min(418px, 100%));
+        gap: 10px;
+        overflow: hidden;
+        padding-bottom: 4px;
+        align-content: start;
+        flex: 0 1 auto !important;
+        max-height: max(168px, calc(100% - 306px));
+      }
+      .aq-us-acct-card {
+        min-height: 164px;
+        border-radius: 11px;
+        background: rgba(15, 23, 42, 0.02);
+        border: 1px solid rgba(15, 23, 42, 0.09);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        font-variant-numeric: tabular-nums;
+      }
+      .aq-us-acct-card.is-current {
+        border-color: rgba(59, 130, 246, 0.32);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card {
+        background: rgba(255, 255, 255, 0.028);
+        border-color: rgba(255, 255, 255, 0.09);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card.is-current {
+        border-color: rgba(96, 165, 250, 0.36);
+      }
+      .aq-us-acct-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 12px;
+        background: rgba(15, 23, 42, 0.032);
+        border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+        cursor: pointer;
+        transition: background-color 0.12s ease;
+      }
+      .aq-us-acct-hdr:hover {
+        background: rgba(15, 23, 42, 0.055);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-hdr {
+        background: rgba(255, 255, 255, 0.04);
+        border-bottom-color: rgba(255, 255, 255, 0.08);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-hdr:hover {
+        background: rgba(255, 255, 255, 0.065);
+      }
+      .aq-us-acct-id {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
+      .aq-us-acct-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        background: #a1a1aa;
+        flex-shrink: 0;
+      }
+      .aq-us-acct-card.is-current .aq-us-acct-dot {
+        background: #3b82f6;
+        box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.2);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-card.is-current .aq-us-acct-dot {
+        background: #60a5fa;
+        box-shadow: 0 0 0 2.5px rgba(96, 165, 250, 0.24);
+      }
+      .aq-us-acct-email {
+        font-size: 13px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+        color: #18181b;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-acct-email {
+        color: #f4f4f6;
+      }
+      .aq-us-acct-tags {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .aq-us-cur-tag {
+        font-size: 9.5px;
+        font-weight: 600;
+        padding: 1.5px 6px;
+        border-radius: 9999px;
+        background: rgba(59, 130, 246, 0.12);
+        color: #2563eb;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-cur-tag {
+        background: rgba(96, 165, 250, 0.18);
+        color: #93c5fd;
+      }
+      .aq-us-acct-body {
+        padding: 10px 12px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .aq-us-pool-blk {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .aq-us-pool-blk + .aq-us-pool-blk {
+        padding-top: 9px;
+        border-top: 1px dashed rgba(127, 127, 127, 0.18);
+      }
+      .aq-us-pool-hdr {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .aq-us-pool-name {
+        font-size: 11px;
+        font-weight: 600;
+        color: #52525b;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-pool-name {
+        color: #c4c4cc;
+      }
+      .aq-us-win-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .aq-us-win-grid.is-one {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .aq-us-win-box {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #ffffff;
+        border: 1px solid rgba(15, 23, 42, 0.07);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-win-box {
+        background: rgba(255, 255, 255, 0.035);
+        border-color: rgba(255, 255, 255, 0.07);
+      }
+      .aq-us-tbl-email {
+        font-weight: 550;
+        color: #18181b;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-tbl-email {
+        color: #f4f4f6;
+      }
+      .aq-us-card {
+        min-height: 101px;
+        padding: 11px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.025);
+        border: 1px solid rgba(15, 23, 42, 0.075);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        font-variant-numeric: tabular-nums;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-card {
+        background: rgba(255, 255, 255, 0.032);
+        border-color: rgba(255, 255, 255, 0.08);
+      }
+      .aq-us-card-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-card-top {
+        color: #9697a3;
+      }
+      .aq-us-kpi-val {
+        font-size: 19px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        line-height: 1.2;
+      }
+      .aq-us-kpi-sub {
+        font-size: 10.5px;
+        color: #71717a;
+        line-height: 1.35;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-kpi-sub {
+        color: #8c8c96;
+      }
+      .aq-us-cap-hero {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+      }
+      .aq-us-cap-money {
+        font-size: 17px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+      }
+      .aq-us-cap-tok {
+        font-size: 12px;
+        font-weight: 500;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-cap-tok {
+        color: #a1a1aa;
+      }
+      .aq-us-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1.5px 6px;
+        border-radius: 9999px;
+        font-size: 10px;
+        font-weight: 550;
+        white-space: nowrap;
+      }
+      .aq-us-badge.is-actual {
+        background: rgba(16, 185, 129, 0.13);
+        color: #059669;
+      }
+      .aq-us-badge.is-est {
+        background: rgba(59, 130, 246, 0.12);
+        color: #2563eb;
+      }
+      .aq-us-badge.is-drift {
+        background: rgba(245, 158, 11, 0.15);
+        color: #b45309;
+      }
+      .aq-us-badge.is-tracking {
+        background: rgba(127, 127, 127, 0.14);
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-badge.is-actual {
+        background: rgba(16, 185, 129, 0.18);
+        color: #34d399;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-badge.is-est {
+        background: rgba(96, 165, 250, 0.16);
+        color: #60a5fa;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-badge.is-drift {
+        background: rgba(251, 191, 36, 0.18);
+        color: #fbbf24;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-badge.is-tracking {
+        background: rgba(255, 255, 255, 0.08);
+        color: #a1a1aa;
+      }
+
+      /* Section & Chart & Tables */
+      .aq-us-sec {
+        border-radius: 10px;
+        border: 1px solid rgba(15, 23, 42, 0.075);
+        background: rgba(15, 23, 42, 0.015);
+        overflow: hidden;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-sec {
+        border-color: rgba(255, 255, 255, 0.08);
+        background: rgba(255, 255, 255, 0.02);
+      }
+      .aq-us-sec-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 12px;
+        border-bottom: 1px solid rgba(127, 127, 127, 0.1);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+      .aq-us-sec-sub {
+        font-size: 10.5px;
+        font-weight: 450;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-sec-sub {
+        color: #8c8c96;
+      }
+      .aq-us-chart {
+        padding: 14px 12px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .aq-us-bars {
+        height: 126px;
+        display: flex;
+        align-items: flex-end;
+        gap: 4px;
+        padding-top: 8px;
+      }
+      .aq-us-bar-col {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        align-items: center;
+        cursor: default;
+      }
+      .aq-us-bar-fill {
+        width: 100%;
+        max-width: 28px;
+        border-radius: 4px 4px 1px 1px;
+        background: #3b82f6;
+        opacity: 0.85;
+        transition: opacity 0.12s ease, transform 0.12s ease;
+        min-height: 2px;
+      }
+      .aq-us-bar-fill.is-zero {
+        background: rgba(127, 127, 127, 0.18);
+        opacity: 0.7;
+      }
+      .aq-us-bar-col:hover .aq-us-bar-fill:not(.is-zero) {
+        opacity: 1;
+        background: #2563eb;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-bar-fill {
+        background: #60a5fa;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-bar-col:hover .aq-us-bar-fill:not(.is-zero) {
+        background: #93c5fd;
+      }
+      .aq-us-axis {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 9.5px;
+        color: #71717a;
+        font-variant-numeric: tabular-nums;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-axis {
+        color: #8c8c96;
+      }
+      .aq-us-axis-lbl {
+        flex: 1;
+        min-width: 0;
+        text-align: center;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .aq-us-sec.is-history-sec {
+        position: relative;
+        flex: 1 1 0%;
+        min-height: 120px;
+        display: flex;
+        flex-direction: column;
+      }
+      .aq-us-sec.is-history-sec > .aq-us-sec-hdr {
+        flex-shrink: 0;
+      }
+      .aq-us-tbl-top-resizer {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 7px;
+        cursor: ns-resize;
+        z-index: 4;
+        border-top: 1.5px solid transparent;
+        transition: border-color 0.12s ease;
+      }
+      .aq-us-tbl-top-resizer:hover,
+      .aq-us-tbl-top-resizer.is-resizing {
+        border-top-color: rgba(59, 130, 246, 0.55);
+      }
+      .aq-us-table-wrap {
+        overflow: hidden;
+      }
+      .aq-us-table-wrap.is-history-wrap {
+        flex: 1 1 0%;
+        min-height: 0;
+      }
+      .aq-us-table-wrap.is-history-wrap thead th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: #fafafb;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-table-wrap.is-history-wrap thead th {
+        background: #1f2027;
+      }
+      .aq-us-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .aq-us-table th {
+        padding: 7px 8px;
+        font-size: 10px;
+        font-weight: 550;
+        color: #71717a;
+        text-align: left;
+        border-bottom: 1px solid rgba(127, 127, 127, 0.12);
+        white-space: nowrap;
+      }
+      .aq-us-table th.is-num,
+      .aq-us-table td.is-num {
+        text-align: right;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-table th {
+        color: #8c8c96;
+      }
+      .aq-us-table td {
+        padding: 7px 8px;
+        border-bottom: 1px solid rgba(127, 127, 127, 0.08);
+        vertical-align: middle;
+        white-space: nowrap;
+      }
+      .aq-us-table tbody tr:last-child td {
+        border-bottom: 0;
+        padding-bottom: 10px;
+      }
+      .aq-us-table tbody tr:hover td {
+        background: rgba(127, 127, 127, 0.045);
+      }
+      .aq-us-share {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 96px;
+      }
+      .aq-us-share-track {
+        flex: 1;
+        height: 5px;
+        border-radius: 999px;
+        background: rgba(127, 127, 127, 0.16);
+        overflow: hidden;
+      }
+      .aq-us-share-bar {
+        height: 100%;
+        border-radius: 999px;
+        background: #3b82f6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-share-bar {
+        background: #60a5fa;
+      }
+      .aq-us-del-btn {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: #a1a1aa;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+        padding: 2px 4px;
+        border-radius: 4px;
+      }
+      .aq-us-del-btn:hover {
+        color: #dc2626;
+        background: rgba(220, 38, 38, 0.1);
+      }
+      .aq-us-empty {
+        padding: 28px 16px;
+        text-align: center;
+        color: #71717a;
+        font-size: 11.5px;
+        line-height: 1.6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-us-empty {
+        color: #8c8c96;
       }
       #aq-key-settings-modal {
         position: fixed;
@@ -3143,14 +4332,45 @@
         min-height: 0;
         min-width: 0;
         margin-top: 0;
-        padding: 2px 8px 6px;
+        padding: 2px 7px 6px 8px;
         display: flex;
         flex-direction: column;
         font-size: 13px;
         line-height: 1.35;
         letter-spacing: -0.006em;
         user-select: none;
-        overflow: hidden;
+        overflow-y: hidden;
+        overflow-x: hidden;
+      }
+      .bg-sidebar {
+        position: relative;
+      }
+      .aq-slim-scrollbar-thumb {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 3px;
+        border-radius: 9999px;
+        background: rgba(113, 113, 122, 0.4);
+        opacity: 0;
+        pointer-events: none;
+        z-index: 25;
+        transition: opacity 220ms ease;
+        will-change: transform, height, width, opacity;
+      }
+      .aq-slim-scrollbar-thumb.is-horiz {
+        width: 0;
+        height: 3px;
+      }
+      .aq-slim-scrollbar-thumb.is-visible {
+        opacity: 1;
+        transition: opacity 70ms ease;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-slim-scrollbar-thumb {
+        background: rgba(161, 161, 170, 0.45);
+      }
+      [data-testid="overlay-scrollbar"] [data-testid="overlay-scrollbar-thumb"] {
+        width: 3px !important;
       }
       .aq-grp-active-sec,
       .aq-grp-top-wrap,
@@ -3239,19 +4459,22 @@
         background-color: rgba(255, 255, 255, 0.11) !important;
         color: #ffffff !important;
       }
+      .bg-sidebar > .px-2 {
+        padding-right: 7px !important;
+      }
       .bg-sidebar > .px-2 + div.h-px,
       .bg-sidebar > div.h-px:has(+ div > [data-testid="settings-button"]) {
         background-color: rgba(24, 24, 27, 0.068) !important;
       }
       .bg-sidebar > .px-2 + div.h-px {
-        margin: 8px 10px 0 !important;
+        margin: 8px 9px 0 10px !important;
       }
       .bg-sidebar > div.h-px:has(+ div > [data-testid="settings-button"]) {
-        margin: 6px 10px 2px !important;
+        margin: 6px 9px 2px 10px !important;
       }
       .bg-sidebar > div:has(> [data-testid="settings-button"]) {
         margin: 2px 0 0 !important;
-        padding: 4px 8px 0 !important;
+        padding: 4px 7px 0 8px !important;
       }
       .bg-sidebar [data-testid="conversation-list-sidebar"] {
         padding: 0 !important;
@@ -3383,11 +4606,11 @@
       }
       .aq-grp-active-sec .aq-smart-list {
         max-height: clamp(86px, 24vh, 214px);
-        overflow-y: auto;
+        overflow-y: hidden;
       }
       .aq-grp-top-wrap {
         position: relative;
-        flex: 0 1 auto;
+        flex: 0 0 auto;
         min-width: 0;
         padding: 4px 4px 5px;
         margin-bottom: 8px;
@@ -3443,34 +4666,16 @@
         color: var(--foreground, #18181b);
       }
       .aq-grp-recent-sec {
-        flex: 1 1 0%;
-        min-height: 72px;
+        flex: 0 0 auto;
+        min-height: 0;
         min-width: 0;
         margin-top: 0;
         padding: 4px 4px 5px;
         display: flex;
         flex-direction: column;
-        overflow: hidden;
-      }
-      .aq-grp-recent-sec:has(> .aq-smart-children.is-collapsed) {
-        flex: 0 0 auto;
-        min-height: 0;
       }
       .aq-grp-recent-sec > .aq-grp-hdr {
         flex-shrink: 0;
-      }
-      .aq-grp-recent-sec > .aq-smart-children {
-        flex: 1 1 0%;
-        min-height: 0;
-        overflow: hidden;
-      }
-      .aq-grp-recent-sec > .aq-smart-children:not(.is-collapsed) > .aq-smart-children-inner {
-        overflow-x: hidden;
-        overflow-y: auto;
-      }
-      .aq-grp-recent-sec > .aq-smart-children.is-collapsed {
-        flex: 0 0 auto;
-        overflow: hidden;
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar > .px-2 + div.h-px,
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar > div.h-px:has(+ div > [data-testid="settings-button"]) {
@@ -3646,7 +4851,7 @@
       .aq-grp-body {
         height: auto;
         max-height: clamp(180px, 44vh, 400px);
-        overflow-y: auto;
+        overflow-y: hidden;
         min-width: 0;
         display: flex;
         flex-direction: column;
@@ -4527,7 +5732,7 @@
         display: flex;
         align-items: center;
         flex-shrink: 0;
-        margin: 6px 8px;
+        margin: 6px 7px 6px 8px;
         padding: 0;
         height: 28px;
         background: transparent;
@@ -4648,11 +5853,14 @@
       .bg-sidebar[data-aq-tab="projects"] #aq-conv-groups + div {
         flex: 1 1 0% !important;
         min-height: 0 !important;
-        padding: 2px 8px 6px !important;
+        padding: 2px 7px 6px 8px !important;
         opacity: 1;
         transform: translateY(0);
         pointer-events: auto;
         transition: opacity 170ms cubic-bezier(0.22, 1, 0.36, 1), transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .bg-sidebar[data-aq-tab="projects"] [data-testid="conversation-list-sidebar"] {
+        overflow-y: hidden !important;
       }
       .bg-sidebar[data-aq-tab="groups"] #aq-conv-groups + div {
         flex: 0 0 0px !important;
@@ -6489,9 +7697,12 @@
         (u.available === true ||
           (Boolean(u.latestVersion) && ['available', 'downloading', 'ready', 'installing'].includes(u.status)))
     );
-    const updateDotHtml = hasUpdateDot
-      ? `<span class="aq-update-dot" title="${escapeHtml(`发现新版本 v${u.latestVersion}`)}"></span>`
-      : '';
+    const activeCompatAlert = getActiveCompatAlert();
+    const updateDotHtml = activeCompatAlert
+      ? `<span class="aq-compat-dot" title="${escapeHtml(activeCompatAlert.summaryTitle)}"></span>`
+      : hasUpdateDot
+        ? `<span class="aq-update-dot" title="${escapeHtml(`发现新版本 v${u.latestVersion}`)}"></span>`
+        : '';
 
     const groups = state.quotaData?.groups || [];
     const activeGroup = groups.length > 0 ? matchQuotaGroup(groups, state.selectedModelLabel) : null;
@@ -6768,20 +7979,23 @@
         : `<span class="aq-panel-version-text">${versionLabel}</span>`;
 
     const settingsBtnHtml = '<button type="button" class="aq-key-settings-btn" data-aq-key-settings-open="1" title="注入器设置" aria-label="注入器设置"><svg class="aq-key-settings-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 8a5.2 5.2 0 0 0-.08-.88l1.42-1.1-1.35-2.34-1.72.66a5.2 5.2 0 0 0-1.52-.88L9.68 1.6H6.32l-.27 1.86c-.55.21-1.06.51-1.52.88l-1.72-.66L1.46 6.02l1.42 1.1a5.3 5.3 0 0 0 0 1.76l-1.42 1.1 1.35 2.34 1.72-.66c.46.37.97.67 1.52.88l.27 1.86h3.36l.27-1.86c.55-.21 1.06-.51 1.52-.88l1.72.66 1.35-2.34-1.42-1.1c.05-.29.08-.58.08-.88Z"/></svg></button>';
+    const usageStatsBtnHtml = '<button type="button" class="aq-key-settings-btn" data-aq-usage-stats-open="1" title="额度统计与历史" aria-label="额度统计与历史"><svg class="aq-key-settings-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13V8.5M8 13V3.5M13 13V6.5"/></svg></button>';
 
     const updateHtml = `
       <div class="aq-q-update">
-        ${settingsBtnHtml}
+        <span class="aq-q-foot-left">${settingsBtnHtml}${usageStatsBtnHtml}</span>
         ${upd.currentVersion ? versionControlHtml : ''}
         ${upd.error ? `<div class="aq-update-error" role="alert">${escapeHtml(upd.error)}</div>` : ''}
       </div>
     `;
 
     const planBadgeHtml = curPlanName ? `<span class="aq-qp-badge">${escapeHtml(curPlanName)}</span>` : '';
+    const compatBannerHtml = renderCompatBannerHtml();
 
     let nextHtml;
     if (groups.length === 0) {
       nextHtml = `
+        ${compatBannerHtml}
         <div class="aq-qp-hdr">
           <span class="aq-qp-title-wrap">
             <span class="aq-qp-title">模型配额</span>
@@ -6826,8 +8040,10 @@
       const headerStatusHtml = state.quotaError
         ? `<span class="aq-qp-status">${escapeHtml(state.quotaError)}</span>`
         : '';
+      const capMatrixHtml = renderOfficialQuotaMatrixHtml(groups, curEmail);
 
       nextHtml = `
+        ${compatBannerHtml}
         <div class="aq-qp-hdr">
           <span class="aq-qp-title-wrap">
             <span class="aq-qp-title">模型配额</span>
@@ -6837,6 +8053,7 @@
         </div>
         ${ctxSectionHtml}
         <div class="aq-qp-groups">${blocks.join('')}</div>
+        ${capMatrixHtml}
         ${accountsHtml}
         ${updateHtml}
       `;
@@ -6994,10 +8211,238 @@
     return results;
   }
 
+  const KEEP_ALIVE_PROMPTS = [
+    'ok',
+    'ping',
+    'hello',
+    'hey',
+    'hi there',
+    'ready?',
+    'status check',
+    'test',
+    'just checking',
+    'say ok',
+    'reply ok',
+    'one word: ready',
+    'confirm ready',
+    'quick check',
+    'still here?',
+    'are you ready?',
+    'reply with yes',
+    'ping check',
+  ];
+  const KEEP_ALIVE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function randomIntBetween(minVal, maxVal) {
+    const lo = Math.ceil(Number(minVal) || 0);
+    const hi = Math.floor(Number(maxVal) || lo);
+    if (hi <= lo) return lo;
+    return lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+
+  function sleepRandomMs(minMs, maxMs) {
+    const delay = randomIntBetween(minMs, maxMs);
+    return new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  function pickKeepAlivePrompt() {
+    if (KEEP_ALIVE_PROMPTS.length === 1) return KEEP_ALIVE_PROMPTS[0];
+    let idx = randomIntBetween(0, KEEP_ALIVE_PROMPTS.length - 1);
+    if (KEEP_ALIVE_PROMPTS[idx] === state.lastKeepAlivePrompt) {
+      idx = (idx + randomIntBetween(1, KEEP_ALIVE_PROMPTS.length - 1)) % KEEP_ALIVE_PROMPTS.length;
+    }
+    const chosen = KEEP_ALIVE_PROMPTS[idx];
+    state.lastKeepAlivePrompt = chosen;
+    return chosen;
+  }
+
+  function getKeepAliveResetJitterMs(resetTs, nowMs = Date.now()) {
+    const ts = Number(resetTs);
+    if (!Number.isFinite(ts) || ts <= 0) return 20_000;
+    const cached = state.keepAliveResetJitterByTs.get(ts);
+    if (cached !== undefined) return cached;
+    if (state.keepAliveResetJitterByTs.size > 40) {
+      for (const keyTs of state.keepAliveResetJitterByTs.keys()) {
+        if (keyTs < nowMs - 24 * 3600_000) {
+          state.keepAliveResetJitterByTs.delete(keyTs);
+        }
+      }
+    }
+    const jitter = randomIntBetween(20_000, 110_000);
+    state.keepAliveResetJitterByTs.set(ts, jitter);
+    return jitter;
+  }
+
+  function syncHiddenKeepAliveState() {
+    const prevHidden = state.hiddenKeepAliveCids;
+    const nextHidden = new Set();
+    for (const cid of state.activeKeepAliveCids) {
+      const low = String(cid || '').trim().toLowerCase();
+      if (KEEP_ALIVE_UUID_RE.test(low)) nextHidden.add(low);
+    }
+    const pending = Array.isArray(state.keepAliveState?.pendingDeletes)
+      ? state.keepAliveState.pendingDeletes
+      : [];
+    for (let i = 0; i < pending.length; i++) {
+      const low = String(pending[i]?.cascadeId || '').trim().toLowerCase();
+      if (KEEP_ALIVE_UUID_RE.test(low)) nextHidden.add(low);
+    }
+    const globalHidden = Array.isArray(state.keepAliveState?.hiddenCascadeIds)
+      ? state.keepAliveState.hiddenCascadeIds
+      : [];
+    for (let i = 0; i < globalHidden.length; i++) {
+      const low = String(globalHidden[i] || '').trim().toLowerCase();
+      if (KEEP_ALIVE_UUID_RE.test(low)) nextHidden.add(low);
+    }
+    let changed = !prevHidden || prevHidden.size !== nextHidden.size;
+    if (!changed && prevHidden) {
+      for (const cid of nextHidden) {
+        if (!prevHidden.has(cid)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    state.hiddenKeepAliveCids = nextHidden;
+
+    let purgedCached = false;
+    for (const cid of nextHidden) {
+      if (state.smartStableMap.delete(cid)) purgedCached = true;
+      if (state.trajMetaById && Object.prototype.hasOwnProperty.call(state.trajMetaById, cid)) {
+        delete state.trajMetaById[cid];
+        purgedCached = true;
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      let styleEl = document.getElementById('aq-hidden-ka-style');
+      if (nextHidden.size === 0) {
+        if (styleEl) styleEl.remove();
+      } else {
+        const selectors = [];
+        for (const cid of nextHidden) {
+          selectors.push(`[data-testid="conversation-row-sidebar"][data-cascade-id="${cid}" i]`);
+          selectors.push(`.aq-smart-slot[data-aq-smart-cid="${cid}" i]`);
+          selectors.push(`[data-aq-recent-cid="${cid}" i]`);
+          selectors.push(`#aq-conv-groups [data-aq-cid="${cid}" i]`);
+        }
+        const cssText = `${selectors.join(',\n')} {\n  display: none !important;\n}`;
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = 'aq-hidden-ka-style';
+          (document.head || document.documentElement).appendChild(styleEl);
+        }
+        if (styleEl.textContent !== cssText) {
+          styleEl.textContent = cssText;
+        }
+      }
+    }
+
+    if ((changed || purgedCached) && !state.disposed) {
+      scheduleRender({ sidebar: true });
+    }
+  }
+
+  async function runKeepAliveCleanupSweep({ forceBatch = false, maxCount = Infinity } = {}) {
+    if (state.disposed || state.keepAliveCleanupRunning) return;
+    if (!forceBatch && state.batchKeepAlive?.active) return;
+    const liveEmail = resolveActiveAccountEmail().toLowerCase();
+    const stateEmail = String(state.keepAliveState?.accountId || '').trim().toLowerCase();
+    if (!liveEmail || !stateEmail || liveEmail !== stateEmail) return;
+
+    const pending = Array.isArray(state.keepAliveState?.pendingDeletes)
+      ? state.keepAliveState.pendingDeletes
+      : [];
+    if (pending.length === 0) return;
+
+    const nowMs = Date.now();
+    let matured = [];
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i];
+      const cid = String(item?.cascadeId || '').trim().toLowerCase();
+      const afterAt = Number(item?.deleteAfterAt) || 0;
+      if (KEEP_ALIVE_UUID_RE.test(cid) && afterAt > 0 && nowMs >= afterAt) {
+        matured.push({ cascadeId: cid, deleteAfterAt: afterAt });
+      }
+    }
+    if (matured.length === 0) return;
+    if (Number.isFinite(maxCount) && maxCount > 0 && matured.length > maxCount) {
+      matured = matured.slice(0, maxCount);
+    }
+
+    state.keepAliveCleanupRunning = true;
+    const cleanedIds = [];
+    try {
+      const csrf = getLsCsrfToken();
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(csrf ? { 'x-codeium-csrf-token': csrf } : {}),
+      };
+      for (let i = 0; i < matured.length; i++) {
+        if (state.disposed || state.batchKeepAlive?.cancelRequested) break;
+        if (!forceBatch && state.batchKeepAlive?.active) break;
+        if (resolveActiveAccountEmail().toLowerCase() !== stateEmail) break;
+        if (i > 0) {
+          await sleepRandomMs(1500, 4000);
+          if (state.disposed || state.batchKeepAlive?.cancelRequested) break;
+          if (!forceBatch && state.batchKeepAlive?.active) break;
+          if (resolveActiveAccountEmail().toLowerCase() !== stateEmail) break;
+        }
+        const entry = matured[i];
+        let done = false;
+        try {
+          const delRes = await fetch('/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ cascadeId: entry.cascadeId }),
+          });
+          if (delRes.ok || delRes.status === 404) {
+            done = true;
+          } else {
+            const errBody = await delRes.text().catch(() => '');
+            if (/not\s*found|does\s*not\s*exist|unknown/i.test(errBody)) {
+              done = true;
+            }
+          }
+        } catch {}
+        if (!done && Date.now() - entry.deleteAfterAt > 24 * 3600_000) {
+          done = true;
+        }
+        if (done) {
+          cleanedIds.push(entry.cascadeId);
+        }
+      }
+      if (!state.disposed && (cleanedIds.length > 0 || matured.length > 0)) {
+        if (cleanedIds.length > 0) {
+          const dropSet = new Set(cleanedIds);
+          if (Array.isArray(state.keepAliveState?.pendingDeletes)) {
+            state.keepAliveState.pendingDeletes = state.keepAliveState.pendingDeletes.filter(
+              (it) => !dropSet.has(String(it?.cascadeId || '').trim().toLowerCase()),
+            );
+          }
+          if (Array.isArray(state.keepAliveState?.hiddenCascadeIds)) {
+            state.keepAliveState.hiddenCascadeIds = state.keepAliveState.hiddenCascadeIds.filter(
+              (id) => !dropSet.has(String(id || '').trim().toLowerCase()),
+            );
+          }
+          syncHiddenKeepAliveState();
+        }
+        sendKeepAliveAction({
+          type: 'cleanup-done',
+          cascadeIds: cleanedIds,
+          hasErrors: cleanedIds.length < matured.length,
+        });
+      }
+    } finally {
+      state.keepAliveCleanupRunning = false;
+    }
+  }
+
   function hasExpiredEnabledKeepAlive(nowMs = Date.now()) {
     const resetTimes = collectEnabledKeepAliveResetTimes(nowMs);
     for (let i = 0; i < resetTimes.length; i++) {
-      if (nowMs >= resetTimes[i] + 3000) return true;
+      const resetTs = resetTimes[i];
+      if (nowMs >= resetTs + getKeepAliveResetJitterMs(resetTs, nowMs)) return true;
     }
     return false;
   }
@@ -7008,18 +8453,33 @@
       state.keepAliveDeadlineTimer = null;
     }
     const nowMs = Date.now();
+    const acctId = resolveActiveAccountEmail().toLowerCase();
     const resetTimes = collectEnabledKeepAliveResetTimes(nowMs);
-    let earliestResetTs = 0;
+    let earliestTriggerAt = 0;
     for (let i = 0; i < resetTimes.length; i++) {
       const resetTs = resetTimes[i];
-      if (resetTs > nowMs && (!earliestResetTs || resetTs < earliestResetTs)) {
-        earliestResetTs = resetTs;
+      if (resetTs > nowMs) {
+        const triggerAt = resetTs + getKeepAliveResetJitterMs(resetTs, nowMs);
+        if (!earliestTriggerAt || triggerAt < earliestTriggerAt) {
+          earliestTriggerAt = triggerAt;
+        }
+      }
+    }
+    if (acctId) {
+      const acctPrefix = `${acctId}|`;
+      for (const [key, wakeAt] of state.keepAlivePoolWakeAfterByKey.entries()) {
+        if (!key.startsWith(acctPrefix)) continue;
+        if (wakeAt > nowMs && wakeAt - nowMs <= 180_000) {
+          if (!earliestTriggerAt || wakeAt < earliestTriggerAt) {
+            earliestTriggerAt = wakeAt;
+          }
+        }
       }
     }
 
-    if (earliestResetTs > nowMs) {
-      // Exact reset deadline timer (+3s safety margin) so we fire promptly without relying on polling intervals.
-      const delayMs = Math.max(1000, Math.min(earliestResetTs - nowMs + 3000, 2_147_483_647));
+    if (earliestTriggerAt > nowMs) {
+      // Randomized post-reset trigger window (+20s..+110s) avoids rigid wall-clock deadline spikes.
+      const delayMs = Math.max(1000, Math.min(earliestTriggerAt - nowMs, 2_147_483_647));
       state.keepAliveDeadlineTimer = setTimeout(() => {
         state.keepAliveDeadlineTimer = null;
         void fetchQuota({ force: true, immediate: true, includeUserStatus: true });
@@ -7057,7 +8517,8 @@
         : `${Date.now().toString(16)}-0000-4000-8000-${Math.random().toString(16).slice(2).padEnd(12, '0').slice(0, 12)}`;
     const cidLower = cascadeId.toLowerCase();
     state.keepAliveRunningPools.add(poolKey);
-    state.hiddenKeepAliveCids.add(cidLower);
+    state.activeKeepAliveCids.add(cidLower);
+    syncHiddenKeepAliveState();
     refreshQuotaTooltipIfVisible();
 
     const csrf = getLsCsrfToken();
@@ -7068,6 +8529,7 @@
 
     let ok = false;
     let errMsg = '';
+    let cascadeCreated = false;
     try {
       const startRes = await fetch('/exa.language_server_pb.LanguageServerService/StartCascade', {
         method: 'POST',
@@ -7080,13 +8542,14 @@
       if (!startRes.ok) {
         throw new Error(`创建会话失败 (${startRes.status})`);
       }
+      cascadeCreated = true;
 
       const sendRes = await fetch('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           cascadeId,
-          items: [{ text: 'hi' }],
+          items: [{ text: pickKeepAlivePrompt() }],
           cascadeConfig: {
             plannerConfig: {
               planModel: model.modelId,
@@ -7160,14 +8623,24 @@
     } catch (err) {
       errMsg = String(err?.message || '唤醒失败');
     } finally {
-      try {
-        await fetch('/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ cascadeId }),
-        });
-      } catch {}
       state.keepAliveRunningPools.delete(poolKey);
+      state.activeKeepAliveCids.delete(cidLower);
+      const deleteAfterAt = cascadeCreated ? Date.now() + randomIntBetween(45_000, 120_000) : 0;
+      if (cascadeCreated) {
+        const curPending = Array.isArray(state.keepAliveState?.pendingDeletes)
+          ? state.keepAliveState.pendingDeletes
+          : [];
+        if (!curPending.some((it) => String(it?.cascadeId || '').toLowerCase() === cidLower)) {
+          state.keepAliveState.pendingDeletes = [...curPending, { cascadeId: cidLower, deleteAfterAt }];
+        }
+        const curHidden = Array.isArray(state.keepAliveState?.hiddenCascadeIds)
+          ? state.keepAliveState.hiddenCascadeIds
+          : [];
+        if (!curHidden.includes(cidLower)) {
+          state.keepAliveState.hiddenCascadeIds = [...curHidden, cidLower];
+        }
+      }
+      syncHiddenKeepAliveState();
       sendKeepAliveAction({
         type: 'complete',
         poolKey,
@@ -7175,11 +8648,9 @@
         ok,
         modelLabel: model.label,
         error: errMsg,
+        ...(cascadeCreated ? { cascadeId: cidLower, deleteAfterAt } : {}),
       });
       if (!state.disposed) {
-        setTimeout(() => {
-          state.hiddenKeepAliveCids.delete(cidLower);
-        }, 30_000);
         if (!skipPostRefresh) {
           await fetchQuota({ force: true, immediate: true, includeUserStatus: true });
           refreshQuotaTooltipIfVisible();
@@ -7433,6 +8904,18 @@
       if (state.batchWakeRunningToken === runToken) return;
       state.batchWakeRunningToken = runToken;
 
+      // Brief organic pause after window/account switches before firing wakeups.
+      await sleepRandomMs(1500, 4000);
+      const activeAtStart = state.batchKeepAlive;
+      if (
+        state.disposed ||
+        !activeAtStart?.active ||
+        activeAtStart.assignedStepToken !== runToken ||
+        activeAtStart.cancelRequested
+      ) {
+        return;
+      }
+
       const groups = Array.isArray(state.quotaData?.groups) ? state.quotaData.groups : [];
       const enabledGroups = [];
       for (let i = 0; i < groups.length; i++) {
@@ -7446,6 +8929,7 @@
       }
 
       let wokenCount = 0;
+      let wakeAttemptCount = 0;
       const errors = [];
       let skippedReason = '';
 
@@ -7476,6 +8960,19 @@
             else alreadyActiveCount += 1;
             continue;
           }
+          if (wakeAttemptCount > 0) {
+            await sleepRandomMs(2000, 5500);
+            const activeMid = state.batchKeepAlive;
+            if (
+              state.disposed ||
+              !activeMid?.active ||
+              activeMid.assignedStepToken !== runToken ||
+              activeMid.cancelRequested
+            ) {
+              return;
+            }
+          }
+          wakeAttemptCount += 1;
           sendBatchKeepAliveAction({
             type: 'step-progress',
             stepSeq: b.stepSeq,
@@ -7501,7 +8998,16 @@
       if (wokenCount > 0) {
         await fetchQuota({ force: true, immediate: true, includeUserStatus: true });
       }
-      if (state.disposed || !state.batchKeepAlive?.active || state.batchKeepAlive?.assignedStepToken !== runToken) {
+      await runKeepAliveCleanupSweep({ forceBatch: true, maxCount: 2 });
+      if (wokenCount > 0) {
+        await sleepRandomMs(1000, 2500);
+      }
+      if (
+        state.disposed ||
+        !state.batchKeepAlive?.active ||
+        state.batchKeepAlive?.assignedStepToken !== runToken ||
+        state.batchKeepAlive?.cancelRequested
+      ) {
         return;
       }
       sendBatchKeepAliveAction({
@@ -7518,7 +9024,11 @@
   }
 
   async function maybeRunKeepAlives() {
-    if (state.batchKeepAlive?.active) return;
+    if (state.disposed || state.batchKeepAlive?.active) return;
+    if (state.keepAliveAutoSweepRunning) {
+      state.keepAliveAutoSweepPending = true;
+      return;
+    }
     const groups = state.quotaData?.groups;
     if (!Array.isArray(groups) || groups.length === 0) {
       scheduleKeepAliveDeadlineTimer();
@@ -7529,26 +9039,57 @@
     if (String(state.keepAliveState?.accountId || '').toLowerCase() !== acctId) return;
     if (state.clientModelConfigs.length === 0) return;
 
-    const nowMs = Date.now();
-    for (let i = 0; i < groups.length; i++) {
-      const g = groups[i];
-      const plan = classifyQuotaGroupKeepAlive(g);
-      if (!plan) continue;
-      const poolCfg = state.keepAliveState?.pools?.[plan.poolKey];
-      const evalRes = evaluateQuotaPoolKeepAlive({
-        group: g,
-        enabled: Boolean(poolCfg?.enabled),
-        poolState: {
-          ...poolCfg,
-          inFlight: Boolean(poolCfg?.inFlight || state.keepAliveRunningPools.has(plan.poolKey)),
-        },
-        nowMs,
-      });
-      if (evalRes.eligible) {
-        await runKeepAliveForGroup(g, { manual: false });
+    state.keepAliveAutoSweepRunning = true;
+    state.keepAliveAutoSweepPending = false;
+    try {
+      const nowMs = Date.now();
+      let triggeredAny = false;
+      for (let i = 0; i < groups.length; i++) {
+        if (state.disposed || state.batchKeepAlive?.active) break;
+        const g = groups[i];
+        const plan = classifyQuotaGroupKeepAlive(g);
+        if (!plan) continue;
+        const poolCfg = state.keepAliveState?.pools?.[plan.poolKey];
+        const wakeKey = `${acctId}|${plan.poolKey}`;
+        if (poolCfg?.enabled) {
+          const targetFrac = Number(plan.targetBucket?.remainingFraction);
+          const resetTs = Date.parse(String(plan.targetBucket?.resetTime || ''));
+          if (Number.isFinite(targetFrac) && targetFrac < 0.999999 && Number.isFinite(resetTs)) {
+            state.keepAlivePoolWakeAfterByKey.set(wakeKey, resetTs + getKeepAliveResetJitterMs(resetTs, nowMs));
+          }
+        }
+        const evalRes = evaluateQuotaPoolKeepAlive({
+          group: g,
+          enabled: Boolean(poolCfg?.enabled),
+          poolState: {
+            ...poolCfg,
+            inFlight: Boolean(poolCfg?.inFlight || state.keepAliveRunningPools.has(plan.poolKey)),
+          },
+          nowMs,
+        });
+        if (evalRes.eligible) {
+          const deferUntil = state.keepAlivePoolWakeAfterByKey.get(wakeKey) || 0;
+          if (deferUntil > nowMs && deferUntil - nowMs <= 180_000) {
+            continue;
+          }
+          state.keepAlivePoolWakeAfterByKey.delete(wakeKey);
+          if (triggeredAny) {
+            await sleepRandomMs(2000, 5500);
+            if (state.disposed || state.batchKeepAlive?.active) break;
+            if (resolveActiveAccountEmail().toLowerCase() !== acctId) break;
+          }
+          triggeredAny = true;
+          await runKeepAliveForGroup(g, { manual: false });
+        }
+      }
+      scheduleKeepAliveDeadlineTimer();
+    } finally {
+      state.keepAliveAutoSweepRunning = false;
+      if (state.keepAliveAutoSweepPending && !state.disposed && !state.batchKeepAlive?.active) {
+        state.keepAliveAutoSweepPending = false;
+        void maybeRunKeepAlives();
       }
     }
-    scheduleKeepAliveDeadlineTimer();
   }
 
   function formatSnapshotTimeLabel(isoStr) {
@@ -7600,6 +9141,7 @@
     state.acctQuotaTooltipId = '';
     const subTt = document.getElementById('aq-acct-quota-tooltip');
     if (subTt) subTt.removeAttribute('data-visible');
+    hideQuotaCapTooltip();
   }
 
   function scheduleHideAccountQuotaTooltip() {
@@ -7613,6 +9155,7 @@
       state.acctQuotaTooltipId = '';
       const subTt = document.getElementById('aq-acct-quota-tooltip');
       if (subTt) subTt.removeAttribute('data-visible');
+      hideQuotaCapTooltip();
     }, 140);
   }
 
@@ -7680,6 +9223,7 @@
       const footHtml = isCur
         ? ''
         : '<div class="aq-acct-tt-foot">基于本地记录与重置时间推算 · 若在其他设备消耗过请切换后刷新</div>';
+      const capMatrixHtml = renderOfficialQuotaMatrixHtml(groups, acct.email || '');
 
       subTt.innerHTML = `
         <div class="aq-qp-hdr">
@@ -7690,8 +9234,10 @@
           <span class="aq-qp-status">${escapeHtml(subLabel)}</span>
         </div>
         <div class="aq-qp-groups">${blocks.join('')}</div>
+        ${capMatrixHtml}
         ${footHtml}
       `;
+      bindOpenHistoryButtons(subTt);
     }
 
     positionAccountQuotaTooltip(subTt, anchorRow);
@@ -8075,6 +9621,33 @@
         openKeySettingsModal();
       });
     }
+    const openUsageStatsBtn = tt.querySelector('[data-aq-usage-stats-open]');
+    if (openUsageStatsBtn) {
+      openUsageStatsBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeQuotaTooltip();
+        openUsageStatsModal({ tab: 'history' });
+      });
+    }
+    bindOpenHistoryButtons(tt);
+    const compatCopyBtn = tt.querySelector('[data-aq-compat-copy]');
+    if (compatCopyBtn) {
+      compatCopyBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        state.quotaTooltipPinned = true;
+        copyCompatReportToClipboard();
+      });
+    }
+    const compatDismissBtn = tt.querySelector('[data-aq-compat-dismiss]');
+    if (compatDismissBtn) {
+      compatDismissBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dismissCurrentCompatAlert();
+      });
+    }
     const openUpdateBtn = tt.querySelector('[data-aq-update-open]');
     if (openUpdateBtn) {
       openUpdateBtn.addEventListener('click', (ev) => {
@@ -8170,6 +9743,355 @@
     if (payload?.message) {
       showFileActionToast(payload.message, payload.ok === false);
     }
+  };
+
+  function detectHostClientVersion() {
+    try {
+      const ua = String(navigator.userAgent || '');
+      const m = ua.match(/\bAntigravity\/([0-9][0-9A-Za-z._-]*)/i);
+      if (m?.[1]) return m[1];
+    } catch {}
+    return String(state.hostCompatBackend?.hostVersion || '').trim();
+  }
+
+  function evaluateHostCompatibilitySnapshot() {
+    const hostVersion = detectHostClientVersion();
+    const prevOkVersion = String(state.hostCompatBackend?.lastOkHostVersion || '').trim();
+    const versionUpgraded = Boolean(hostVersion && prevOkVersion && hostVersion !== prevOkVersion);
+    const pathname = String(window.location?.pathname || '');
+    const isChatRoute = pathname === '/' || pathname.startsWith('/c/');
+    const isAuthenticatedWorkbench = Boolean(
+      state.userProfile?.email || state.quotaData?.groups?.length || pathname.startsWith('/c/')
+    );
+
+    const checks = [];
+    if (!isAuthenticatedWorkbench) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'unauthenticated-or-loading',
+        hostVersion,
+        prevOkHostVersion: prevOkVersion || null,
+        versionUpgraded,
+        injectorVersion: INJECT_VERSION,
+        failed: [],
+        checks: [],
+      };
+    }
+
+    // 1. Quota & CSRF contract
+    const csrf = getLsCsrfToken();
+    if (!csrf) {
+      checks.push({ id: 'quotaAuth', label: '认证令牌', ok: false, detail: '无法读取 agy_session_csrf_token / csrfToken' });
+    } else if (state.quotaCompatBrokenReason) {
+      checks.push({ id: 'quotaAuth', label: '配额接口', ok: false, detail: state.quotaCompatBrokenReason });
+    } else {
+      checks.push({ id: 'quotaAuth', label: '配额与认证接口', ok: true });
+    }
+
+    // 2. Composer & quota chip host
+    if (isChatRoute) {
+      const composerOk = Boolean(findComposerParts()?.rightGroup && document.getElementById('aq-quota-chip'));
+      checks.push(
+        composerOk
+          ? { id: 'composerHost', label: '输入框胶囊宿主', ok: true }
+          : { id: 'composerHost', label: '输入框胶囊宿主', ok: false, detail: '输入框底栏结构变更，无法挂载配额胶囊' }
+      );
+    } else {
+      checks.push({ id: 'composerHost', label: '输入框胶囊宿主', ok: true, skipped: true });
+    }
+
+    // 3. Sidebar mount anchors (skip in detached chat window or when user collapsed left sidebar)
+    const sbRoot = findSidebarRoot();
+    const mainLeft =
+      document.querySelector('[data-testid="conversation-view"], main')?.getBoundingClientRect?.().left || 0;
+    const sidebarExpectedVisible = !state.detachedChatMode && (Boolean(sbRoot) || mainLeft >= 160);
+    if (!sidebarExpectedVisible) {
+      checks.push({ id: 'sidebarHost', label: '侧边栏挂载锚点', ok: true, skipped: true });
+    } else {
+      const hasConvList = Boolean(sbRoot?.querySelector?.('[data-testid="conversation-list-sidebar"]'));
+      const hasGroupsPanel = Boolean(document.getElementById('aq-conv-groups'));
+      checks.push(
+        sbRoot && hasConvList && hasGroupsPanel
+          ? { id: 'sidebarHost', label: '侧边栏挂载锚点', ok: true }
+          : {
+              id: 'sidebarHost',
+              label: '侧边栏挂载锚点',
+              ok: false,
+              detail: !sbRoot
+                ? '未找到 .bg-sidebar 容器'
+                : !hasConvList
+                  ? '未找到 conversation-list-sidebar 节点'
+                  : '分组面板 #aq-conv-groups 未成功挂载',
+            }
+      );
+    }
+
+    // 4. Native Redux store (trajectorySummaries + sidebarProjects)
+    const store = findNativeReduxStore();
+    const st = store?.getState?.();
+    const hasTrajSums = Boolean(st?.trajectorySummaries && typeof st.trajectorySummaries === 'object');
+    const hasProjects = Boolean(st?.sidebarProjects && Array.isArray(st.sidebarProjects.projects));
+    checks.push(
+      store && hasTrajSums && hasProjects
+        ? { id: 'reduxStore', label: 'Redux 会话数据源', ok: true }
+        : {
+            id: 'reduxStore',
+            label: 'Redux 会话数据源',
+            ok: false,
+            detail: !store
+              ? '无法从 React Fiber 获取 Redux store'
+              : 'store 缺少 trajectorySummaries 或 sidebarProjects 结构',
+          }
+    );
+
+    // 5. TanStack Router instance
+    const hasRouter = Boolean(findNativeAppRouter());
+    checks.push(
+      hasRouter
+        ? { id: 'appRouter', label: '前端路由实例', ok: true }
+        : { id: 'appRouter', label: '前端路由实例', ok: false, detail: '无法获取 TanStack Router（影响独立窗口无刷切会话）' }
+    );
+
+    // 6. Local SQLite conversation DB schema (from daemon)
+    const dbCheck = state.hostCompatBackend?.dbSchema;
+    if (!dbCheck || dbCheck.ok !== false) {
+      checks.push({ id: 'sqliteSchema', label: '本地会话库结构', ok: true, skipped: Boolean(dbCheck?.skipped) });
+    } else {
+      checks.push({
+        id: 'sqliteSchema',
+        label: '本地会话库结构',
+        ok: false,
+        detail: String(dbCheck.reason || '本地会话库 steps 表结构变更'),
+      });
+    }
+
+    const failed = checks.filter((c) => c.ok === false);
+    const sig = failed.length > 0 ? `${hostVersion || 'unknown'}:${failed.map((f) => f.id).sort().join(',')}` : '';
+    return {
+      ok: failed.length === 0,
+      skipped: false,
+      hostVersion: hostVersion || null,
+      prevOkHostVersion: prevOkVersion || null,
+      versionUpgraded,
+      injectorVersion: INJECT_VERSION,
+      signature: sig,
+      failed,
+      checks,
+    };
+  }
+
+  function getActiveCompatAlert() {
+    const rep = state.compatReport;
+    if (!rep || rep.ok || !Array.isArray(rep.failed) || rep.failed.length === 0) return null;
+    const dismissedSig = String(state.hostCompatBackend?.dismissedSig || '').trim();
+    const dismissed = Boolean(rep.signature && dismissedSig && rep.signature === dismissedSig);
+    const verLabel = rep.hostVersion ? `Antigravity ${rep.hostVersion}` : '当前客户端';
+    const headerTitle =
+      rep.versionUpgraded && rep.prevOkHostVersion
+        ? `检测到客户端更新 (${rep.prevOkHostVersion} → ${rep.hostVersion}) · 需适配`
+        : `${verLabel} 兼容性提醒（${rep.failed.length} 项需适配）`;
+    const summaryTitle = `${headerTitle}：${rep.failed.map((f) => f.label).join('、')}`;
+    return {
+      ...rep,
+      dismissed,
+      headerTitle,
+      summaryTitle,
+    };
+  }
+
+  function formatCompatDiagnosticText(rep = state.compatReport) {
+    if (!rep) return '';
+    const verPart =
+      rep.versionUpgraded && rep.prevOkHostVersion
+        ? `${rep.prevOkHostVersion} -> ${rep.hostVersion}`
+        : rep.hostVersion || 'unknown';
+    const lines = [
+      `[Antigravity Quota 兼容性自检] 插件=${rep.injectorVersion} 客户端=${verPart}`,
+      ...rep.failed.map((f) => `- ${f.label}: ${f.detail || '结构变更'}`),
+    ];
+    return lines.join('\n');
+  }
+
+  function copyCompatReportToClipboard() {
+    const text = formatCompatDiagnosticText();
+    if (!text) return;
+    try {
+      void navigator.clipboard?.writeText?.(text);
+    } catch {}
+    state.compatCopiedUntil = Date.now() + 1800;
+    if (state.compatCopyTimer) clearTimeout(state.compatCopyTimer);
+    state.compatCopyTimer = setTimeout(() => {
+      state.compatCopyTimer = null;
+      const tt = document.getElementById('aq-quota-tooltip');
+      if (tt) tt.__aqLastHtml = '';
+      refreshQuotaTooltipIfVisible();
+      syncCompatFallbackPill();
+    }, 1850);
+    const tt = document.getElementById('aq-quota-tooltip');
+    if (tt) tt.__aqLastHtml = '';
+    refreshQuotaTooltipIfVisible();
+    syncCompatFallbackPill();
+  }
+
+  function dismissCurrentCompatAlert() {
+    const sig = String(state.compatReport?.signature || '').trim();
+    if (!sig) return;
+    state.hostCompatBackend.dismissedSig = sig;
+    if (typeof window.__aqUiPrefsAction === 'function') {
+      try {
+        window.__aqUiPrefsAction(JSON.stringify({ type: 'set-compat-state', dismissedSig: sig }));
+      } catch {}
+    }
+    renderQuotaChipContent();
+    const tt = document.getElementById('aq-quota-tooltip');
+    if (tt) tt.__aqLastHtml = '';
+    refreshQuotaTooltipIfVisible();
+    syncCompatFallbackPill();
+  }
+
+  function renderCompatBannerHtml() {
+    const alert = getActiveCompatAlert();
+    if (!alert || alert.dismissed) return '';
+    const copied = Date.now() < state.compatCopiedUntil;
+    const itemsHtml = alert.failed
+      .map((f) => `<li><strong>${escapeHtml(f.label)}</strong>：${escapeHtml(f.detail || '需适配')}</li>`)
+      .join('');
+    return `
+      <div class="aq-compat-banner" role="status">
+        <div class="aq-compat-hdr">
+          <span>${escapeHtml(alert.headerTitle)}</span>
+          <span class="aq-compat-actions">
+            <button type="button" class="aq-compat-btn" data-aq-compat-copy="1">${copied ? '已复制' : '复制诊断'}</button>
+            <button type="button" class="aq-compat-btn" data-aq-compat-dismiss="1" title="在当前版本忽略此提醒">已知晓</button>
+          </span>
+        </div>
+        <ul class="aq-compat-list">${itemsHtml}</ul>
+      </div>
+    `;
+  }
+
+  function syncCompatFallbackPill() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const alert = getActiveCompatAlert();
+    const hasChip = Boolean(document.getElementById('aq-quota-chip'));
+    if (!alert || alert.dismissed || hasChip) {
+      document.getElementById('aq-compat-fallback-pill')?.remove();
+      return;
+    }
+    let pill = document.getElementById('aq-compat-fallback-pill');
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = 'aq-compat-fallback-pill';
+      document.body.appendChild(pill);
+    }
+    const copied = Date.now() < state.compatCopiedUntil;
+    const label = copied
+      ? '✓ 已复制兼容性诊断信息'
+      : `⚠ ${alert.headerTitle}（点击复制诊断）`;
+    pill.innerHTML = '';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'aq-compat-fb-copy';
+    copyBtn.title = formatCompatDiagnosticText(alert);
+    copyBtn.textContent = label;
+    copyBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      copyCompatReportToClipboard();
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'aq-compat-fb-close';
+    closeBtn.title = '已知晓并收起';
+    closeBtn.setAttribute('aria-label', '已知晓并收起');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissCurrentCompatAlert();
+    });
+    pill.appendChild(copyBtn);
+    pill.appendChild(closeBtn);
+  }
+
+  function runHostCompatibilityCheck({ isConfirmPass = false } = {}) {
+    if (!isInstanceAlive()) return;
+    if (document.hidden) {
+      scheduleHostCompatibilityCheck(isConfirmPass ? 4000 : 3000);
+      return;
+    }
+    const snap = evaluateHostCompatibilitySnapshot();
+    if (snap.skipped) {
+      scheduleHostCompatibilityCheck(4500);
+      return;
+    }
+    if (snap.ok) {
+      if (state.compatConfirmTimer) {
+        clearTimeout(state.compatConfirmTimer);
+        state.compatConfirmTimer = null;
+      }
+      const wasFailed = Boolean(state.compatReport && !state.compatReport.ok);
+      state.compatReport = snap;
+      const curHostVer = String(snap.hostVersion || '').trim();
+      if (curHostVer && curHostVer !== state.hostCompatBackend.lastOkHostVersion) {
+        state.hostCompatBackend.lastOkHostVersion = curHostVer;
+        if (typeof window.__aqUiPrefsAction === 'function') {
+          try {
+            window.__aqUiPrefsAction(
+              JSON.stringify({ type: 'set-compat-state', lastOkHostVersion: curHostVer })
+            );
+          } catch {}
+        }
+      }
+      renderQuotaChipContent();
+      if (wasFailed) {
+        const tt = document.getElementById('aq-quota-tooltip');
+        if (tt) tt.__aqLastHtml = '';
+        refreshQuotaTooltipIfVisible();
+      }
+      syncCompatFallbackPill();
+      return;
+    }
+
+    // Require a second pass 2.5s later before surfacing an alert to avoid transient startup false alarms
+    if (!isConfirmPass) {
+      if (state.compatConfirmTimer) clearTimeout(state.compatConfirmTimer);
+      state.compatConfirmTimer = setTimeout(() => {
+        state.compatConfirmTimer = null;
+        runHostCompatibilityCheck({ isConfirmPass: true });
+      }, 2500);
+      return;
+    }
+
+    state.compatReport = snap;
+    renderQuotaChipContent();
+    const tt = document.getElementById('aq-quota-tooltip');
+    if (tt) tt.__aqLastHtml = '';
+    refreshQuotaTooltipIfVisible();
+    syncCompatFallbackPill();
+
+    // Keep low-frequency recovery checks while unhealthy so slow startup/restore auto-clears once mounted.
+    const alertNow = getActiveCompatAlert();
+    if (alertNow && !alertNow.dismissed) {
+      scheduleHostCompatibilityCheck(15_000);
+    }
+  }
+
+  function scheduleHostCompatibilityCheck(delayMs = 5500) {
+    if (state.compatCheckTimer) {
+      clearTimeout(state.compatCheckTimer);
+    }
+    state.compatCheckTimer = setTimeout(() => {
+      state.compatCheckTimer = null;
+      runHostCompatibilityCheck({ isConfirmPass: false });
+    }, Math.max(300, delayMs));
+  }
+
+  window.__aqGetCompatReport = function () {
+    if (!isInstanceAlive()) return null;
+    const live = evaluateHostCompatibilitySnapshot();
+    return live.skipped && state.compatReport ? state.compatReport : live;
   };
 
   function getLsCsrfToken() {
@@ -8408,9 +10330,16 @@
     return Boolean(viewCid && viewCid === cidLower);
   }
 
+  function isAtConversationPathname(cidLower) {
+    const curPath = String(window.location?.pathname || '').trim().toLowerCase();
+    return Boolean(cidLower && (curPath === `/c/${cidLower}` || curPath.startsWith(`/c/${cidLower}/`)));
+  }
+
   function forceLocationToConversation(cid) {
+    const suffix = `${window.location?.search || ''}${window.location?.hash || ''}`;
+    const targetUrl = `/c/${encodeURIComponent(cid)}${suffix}`;
     try {
-      window.location.replace(`/c/${encodeURIComponent(cid)}`);
+      window.location.replace(targetUrl);
     } catch {
       window.location.pathname = `/c/${encodeURIComponent(cid)}`;
     }
@@ -8421,12 +10350,14 @@
     if (!/^[0-9a-f-]{36}$/i.test(cid)) return;
     const cidLower = cid.toLowerCase();
     clearDetachedNavTimers();
-    if (hasLoadedConversationView(cidLower)) return;
+    if (hasLoadedConversationView(cidLower) || isAtConversationPathname(cidLower)) return;
 
     let attempts = 0;
     const trySpaJump = () => {
       state.detachedNavEarlyTimer = null;
-      if (!isInstanceAlive() || hasLoadedConversationView(cidLower)) return;
+      if (!isInstanceAlive() || hasLoadedConversationView(cidLower) || isAtConversationPathname(cidLower)) {
+        return;
+      }
       if (tryNativeSpaNavigateToConversation(cid)) {
         return;
       }
@@ -8437,11 +10368,12 @@
     };
     trySpaJump();
 
-    // Last-resort fallback only if SPA navigation still hasn't mounted the conversation view.
+    // Last-resort fallback ONLY if SPA router never even updated location.pathname to /c/<cid>.
+    // Never hard-reload when pathname is already /c/<cid> (cold .db trajectories may still be loading in LS).
     state.detachedNavTimer = setTimeout(() => {
       state.detachedNavTimer = null;
       if (!isInstanceAlive()) return;
-      if (!hasLoadedConversationView(cidLower)) {
+      if (!hasLoadedConversationView(cidLower) && !isAtConversationPathname(cidLower)) {
         clearDetachedNavTimers();
         forceLocationToConversation(cid);
       }
@@ -8564,6 +10496,104 @@
   window.__aqWindowActionStatus = function (payload) {
     if (!isInstanceAlive()) return;
     showWindowActionToast(payload);
+  };
+
+  window.__aqRestoreInputFocus = function (opts = {}) {
+    if (!isInstanceAlive() || state.disposed) return false;
+    if (state.restoreInputFocusCleanup) {
+      try {
+        state.restoreInputFocusCleanup();
+      } catch {}
+      state.restoreInputFocusCleanup = null;
+    }
+
+    const rawCid = String(opts?.cascadeId || '').trim();
+    const targetCidLower = /^[0-9a-f-]{36}$/i.test(rawCid) ? rawCid.toLowerCase() : '';
+
+    const isForeignFocused = () => {
+      const ae = document.activeElement;
+      if (!ae || ae === document.body || ae === document.documentElement) return false;
+      if (ae.closest?.('#aq-usage-stats-modal, #aq-key-settings-modal, .settings-modal-container')) return true;
+      return ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT';
+    };
+
+    const isTargetViewMounted = () => !targetCidLower || hasLoadedConversationView(targetCidLower);
+
+    const findVisibleEditor = () => {
+      const scope = targetCidLower
+        ? document.querySelector(`[data-testid="conversation-view"][data-cascade-id="${rawCid}"]`) ||
+          document.querySelector('[data-testid="conversation-view"]')
+        : null;
+      const candidates = [
+        scope?.querySelector?.('[data-lexical-editor="true"]'),
+        document.querySelector('#antigravity\\.agentSidePanelInputBox [data-lexical-editor="true"]'),
+        ...document.querySelectorAll('[data-lexical-editor="true"]'),
+      ].filter(Boolean);
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return el;
+      }
+      return null;
+    };
+
+    const focusEditor = (ed) => {
+      if (!ed?.isConnected || !isInstanceAlive() || isForeignFocused()) return false;
+      try {
+        ed.focus({ preventScroll: true });
+        if (ed.textContent) {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(ed);
+          range.collapse(false);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+        return document.activeElement === ed || ed.contains(document.activeElement);
+      } catch {
+        return false;
+      }
+    };
+
+    const immediate = isTargetViewMounted() ? findVisibleEditor() : null;
+    if (immediate) {
+      requestAnimationFrame(() => focusEditor(immediate));
+      return true;
+    }
+
+    let obs = null;
+    let timer = 0;
+    const stopWait = () => {
+      if (obs) {
+        try {
+          obs.disconnect();
+        } catch {}
+        obs = null;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
+      window.removeEventListener('pointerdown', onUserAct, true);
+      window.removeEventListener('keydown', onUserAct, true);
+      if (state.restoreInputFocusCleanup === stopWait) {
+        state.restoreInputFocusCleanup = null;
+      }
+    };
+    const onUserAct = () => stopWait();
+    window.addEventListener('pointerdown', onUserAct, true);
+    window.addEventListener('keydown', onUserAct, true);
+    obs = new MutationObserver(() => {
+      if (!isTargetViewMounted()) return;
+      const ed = findVisibleEditor();
+      if (!ed) return;
+      stopWait();
+      requestAnimationFrame(() => focusEditor(ed));
+    });
+    obs.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    timer = setTimeout(stopWait, 3000);
+    state.restoreInputFocusCleanup = stopWait;
+    return false;
   };
 
   window.__aqRenderDetachedWindows = function (payload) {
@@ -8724,7 +10754,7 @@
   }
 
   const FILE_TARGET_SKIP_SELECTOR =
-    '#aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-key-settings-modal, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-context-tooltip, #aq-turn-tooltip, .settings-modal-container, [data-aq-settings-ext], [data-lexical-editor]';
+    '#aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-key-settings-modal, #aq-usage-stats-modal, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-qcap-tooltip, #aq-context-tooltip, #aq-turn-tooltip, .settings-modal-container, [data-aq-settings-ext], [data-lexical-editor]';
 
   function resolveFileTargetFromNode(node) {
     const el = node?.nodeType === 1 ? node : node?.parentElement;
@@ -9211,6 +11241,1164 @@
     }, 0);
   }
 
+  function classifyClientPoolKey(group) {
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const bucketIds = buckets.map((b) => String(b?.bucketId || '').toLowerCase()).join(' ');
+    const hay = `${group?.displayName || ''} ${group?.description || ''} ${bucketIds}`.toLowerCase();
+    if (/\b3p\b|3p-|claude|gpt|opus|sonnet|haiku|第三方/.test(hay)) return 'third_party';
+    if (/argon/.test(hay) && !/gemini\s*models/.test(hay)) return 'argon';
+    if (/gemini/.test(hay)) return 'gemini';
+    const slug = String(group?.displayName || 'other')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return slug || 'other';
+  }
+
+  function shortMatrixPoolLabel(poolKey, displayName = '') {
+    if (poolKey === 'gemini') return 'Gemini';
+    if (poolKey === 'third_party') return 'Claude';
+    if (poolKey === 'argon') return 'Argon';
+    const clean = String(displayName || poolKey || '模型组').trim();
+    return clean.length > 12 ? `${clean.slice(0, 11)}…` : clean;
+  }
+
+  function formatCompactMoney(val, currency = 'cny') {
+    const num = Number(val);
+    const sym = currency === 'usd' ? '$' : '¥';
+    if (!Number.isFinite(num) || num <= 0) return `${sym}0`;
+    if (num >= 1000) return `${sym}${Math.round(num)}`;
+    if (num >= 100) return `${sym}${num.toFixed(0)}`;
+    if (num >= 10) return `${sym}${num.toFixed(1).replace(/\.0$/, '')}`;
+    if (num >= 1) return `${sym}${num.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}`;
+    return `${sym}${num.toFixed(2)}`;
+  }
+
+  function formatCompactTokensShort(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return '0';
+    if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '')}B`;
+    if (num >= 100_000_000) return `${Math.round(num / 1_000_000)}M`;
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+    if (num >= 1_000) return `${Math.round(num / 1_000)}K`;
+    return `${Math.round(num)}`;
+  }
+
+  function formatShortDateTime(tsMs) {
+    const n = Number(tsMs);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function hideQuotaCapTooltip() {
+    if (state.qcapTooltipTimer) {
+      clearTimeout(state.qcapTooltipTimer);
+      state.qcapTooltipTimer = null;
+    }
+    const pop = document.getElementById('aq-qcap-tooltip');
+    if (pop) pop.removeAttribute('data-visible');
+  }
+
+  function renderQuotaCapPopoverHtml(cap, poolLabel, winLabel) {
+    const title = `${poolLabel} · ${winLabel} 满额`;
+    if (!cap || cap.status === 'none') {
+      const used = cap?.currentUsed;
+      const usedRow =
+        used && used.tokens > 0
+          ? `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">本周期已用</span><span class="aq-qcap-pop-val">${escapeHtml(formatCompactMoney(used.cny, 'cny'))}<span class="aq-qcap-pop-sub">${escapeHtml(formatCompactTokensShort(used.tokens))}</span></span></div>`
+          : '';
+      return `
+        <div class="aq-qcap-pop-hdr">
+          <span class="aq-qcap-pop-title">${escapeHtml(title)}</span>
+          <span class="aq-us-badge is-tracking">待统计</span>
+        </div>
+        ${usedRow ? `<div class="aq-qcap-pop-rows" style="margin-bottom:5px">${usedRow}</div>` : ''}
+        <div class="aq-qcap-pop-note">周期内消耗 ≥1% 自动推算满额，从 100% 连续跑满至 0% 记为实测。</div>
+        <div class="aq-qcap-pop-foot">点击查看账户历史额度</div>
+      `;
+    }
+
+    const isActual = cap.status === 'actual';
+    const isDrift = cap.source === 'drift-est';
+    const badgeCls = isDrift ? 'is-drift' : isActual ? 'is-actual' : 'is-est';
+    const badgeText = isDrift
+      ? '疑似调额'
+      : cap.source === 'current-actual'
+        ? '本周期实测'
+        : isActual
+          ? '最近实测'
+          : cap.source === 'current-est'
+            ? '本周期推算'
+            : '历史推算';
+
+    const rows = [];
+    rows.push(
+      `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">官方满额</span><span class="aq-qcap-pop-val"><strong>${escapeHtml(formatCompactMoney(cap.fullCny, 'cny'))}</strong><span class="aq-qcap-pop-sub">${escapeHtml(formatCompactMoney(cap.fullUsd, 'usd'))}</span></span></div>`
+    );
+    rows.push(
+      `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">参考 Token</span><span class="aq-qcap-pop-val">${escapeHtml(formatCompactTokensShort(cap.fullTokens))}</span></div>`
+    );
+    if (cap.currentUsed && cap.currentUsed.tokens > 0) {
+      const pctNote =
+        Number(cap.currentUsed.deltaFrac) >= 0.005
+          ? ` (${Math.round(cap.currentUsed.deltaFrac * 100)}%)`
+          : '';
+      rows.push(
+        `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">本周期已用</span><span class="aq-qcap-pop-val">${escapeHtml(formatCompactMoney(cap.currentUsed.cny, 'cny'))}<span class="aq-qcap-pop-sub">${escapeHtml(formatCompactTokensShort(cap.currentUsed.tokens))}${pctNote}</span></span></div>`
+      );
+    }
+    if (Number(cap.cacheHitRate) > 0) {
+      rows.push(
+        `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">缓存命中率</span><span class="aq-qcap-pop-val">${(cap.cacheHitRate * 100).toFixed(1)}%</span></div>`
+      );
+    }
+    if (cap.source === 'last-actual' && cap.currentLiveEst) {
+      rows.push(
+        `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">当前实时推算</span><span class="aq-qcap-pop-val">${escapeHtml(formatCompactMoney(cap.currentLiveEst.cny, 'cny'))}</span></div>`
+      );
+    }
+    if (isDrift && cap.driftFromActual) {
+      const pctChg = Math.round((Number(cap.driftFromActual.pctChange) || 0) * 100);
+      const sign = pctChg >= 0 ? '+' : '';
+      rows.push(
+        `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">上次实测</span><span class="aq-qcap-pop-val">${escapeHtml(formatCompactMoney(cap.driftFromActual.prevCny, 'cny'))}<span class="aq-qcap-pop-sub">${sign}${pctChg}%</span></span></div>`
+      );
+    }
+    if (cap.measuredAt) {
+      rows.push(
+        `<div class="aq-qcap-pop-row"><span class="aq-qcap-pop-lbl">${isActual ? '实测时间' : '更新时间'}</span><span class="aq-qcap-pop-val">${escapeHtml(formatShortDateTime(cap.measuredAt))}</span></div>`
+      );
+    }
+
+    return `
+      <div class="aq-qcap-pop-hdr">
+        <span class="aq-qcap-pop-title">${escapeHtml(title)}</span>
+        <span class="aq-us-badge ${badgeCls}">${badgeText}</span>
+      </div>
+      <div class="aq-qcap-pop-rows">${rows.join('')}</div>
+      <div class="aq-qcap-pop-foot">点击查看账户历史额度</div>
+    `;
+  }
+
+  function showQuotaCapTooltip(cellEl) {
+    if (!cellEl || !cellEl.isConnected) return;
+    const email = cellEl.getAttribute('data-aq-open-history') || '';
+    const poolKey = cellEl.getAttribute('data-aq-qcap-pool') || '';
+    const poolLabel = cellEl.getAttribute('data-aq-qcap-label') || poolKey || '模型组';
+    const winKey = cellEl.getAttribute('data-aq-qcap-win') || '5h';
+    const winLabel = winKey === 'weekly' ? '周' : '5h';
+    const cap = email && poolKey ? state.quotaSummary?.byAccount?.[email]?.pools?.[poolKey]?.[winKey] || null : null;
+
+    const pop = ensureTooltipEl('aq-qcap-tooltip');
+    pop.innerHTML = renderQuotaCapPopoverHtml(cap, poolLabel, winLabel);
+
+    const rect = cellEl.getBoundingClientRect();
+    const popW = pop.offsetWidth || 242;
+    const popH = pop.offsetHeight || 130;
+    const centerLeft = rect.left + rect.width / 2 - popW / 2;
+    const left = Math.max(10, Math.min(centerLeft, window.innerWidth - popW - 10));
+    const preferTop = rect.top - popH - 8;
+    const top = preferTop >= 10 ? preferTop : Math.min(window.innerHeight - popH - 10, rect.bottom + 8);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    pop.setAttribute('data-visible', '1');
+  }
+
+  function renderOfficialQuotaMatrixHtml(groups, email = '') {
+    if (!Array.isArray(groups) || groups.length === 0) return '';
+    const normEmail = String(email || '').trim().toLowerCase();
+    const acctSummary = normEmail ? state.quotaSummary?.byAccount?.[normEmail] || null : null;
+    const seenPools = new Set();
+    const rows = [];
+
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (!g || typeof g !== 'object') continue;
+      const poolKey = classifyClientPoolKey(g);
+      if (seenPools.has(poolKey)) continue;
+      seenPools.add(poolKey);
+      const poolLabel = shortMatrixPoolLabel(poolKey, g.displayName);
+      const poolSum = acctSummary?.pools?.[poolKey] || null;
+      const renderCell = (cap, winKey) => {
+        const attrs = `data-aq-open-history="${escapeHtml(normEmail)}" data-aq-qcap-pool="${escapeHtml(poolKey)}" data-aq-qcap-label="${escapeHtml(poolLabel)}" data-aq-qcap-win="${escapeHtml(winKey)}"`;
+        if (!cap || cap.status === 'none') {
+          return `<span class="aq-qcap-cell" ${attrs}><span class="aq-qcap-none">—</span></span>`;
+        }
+        const isActual = cap.status === 'actual';
+        const isDrift = cap.source === 'drift-est';
+        const dot = isActual ? '<span class="aq-qcap-dot" aria-hidden="true"></span>' : '';
+        const mCls = isDrift ? ' is-drift' : isActual ? '' : ' is-est';
+        return `<span class="aq-qcap-cell" ${attrs}>${dot}<span class="aq-qcap-m${mCls}">${escapeHtml(formatCompactMoney(cap.fullCny, 'cny'))}</span></span>`;
+      };
+      rows.push(
+        `<tr><td title="${escapeHtml(g.displayName || poolKey)}">${escapeHtml(poolLabel)}</td><td>${renderCell(poolSum?.['5h'], '5h')}</td><td>${renderCell(poolSum?.weekly, 'weekly')}</td></tr>`
+      );
+    }
+
+    if (rows.length === 0) return '';
+    return `
+      <div class="aq-qcap-sec">
+        <div class="aq-qcap-hdr">
+          <span class="aq-qcap-title" data-aq-open-history="${escapeHtml(normEmail)}" title="点击查看账户历史额度">官方参考满额</span>
+          <span class="aq-qcap-legend"><span><span class="aq-qcap-dot"></span>实测</span><span>无点为推算</span></span>
+        </div>
+        <table class="aq-qcap-table">
+          <thead><tr><th>模型组</th><th>5h 满额</th><th>周满额</th></tr></thead>
+          <tbody>${rows.join('')}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function bindOpenHistoryButtons(container) {
+    if (!container) return;
+    const triggers = container.querySelectorAll('[data-aq-open-history]');
+    for (let i = 0; i < triggers.length; i++) {
+      const el = triggers[i];
+      el.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const email = el.getAttribute('data-aq-open-history') || '';
+        hideQuotaCapTooltip();
+        closeQuotaTooltip();
+        hideAccountQuotaTooltip();
+        openUsageStatsModal({ tab: 'history', email });
+      });
+      if (el.hasAttribute('data-aq-qcap-pool')) {
+        el.addEventListener('pointerenter', () => {
+          if (state.qcapTooltipTimer) clearTimeout(state.qcapTooltipTimer);
+          state.qcapTooltipTimer = setTimeout(() => {
+            state.qcapTooltipTimer = null;
+            showQuotaCapTooltip(el);
+          }, 40);
+        });
+        el.addEventListener('pointerleave', () => {
+          hideQuotaCapTooltip();
+        });
+      }
+    }
+  }
+
+  function sendUsageStatsAction(payload) {
+    if (typeof window.__aqUsageStatsAction !== 'function') return false;
+    try {
+      window.__aqUsageStatsAction(JSON.stringify(payload || {}));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function cleanupUsageStatsDrag() {
+    const d = state.usageStatsDrag;
+    if (!d) return;
+    state.usageStatsDrag = null;
+    document.body.classList.remove('aq-us-resizing');
+    try {
+      window.removeEventListener('pointermove', d.onMove, true);
+      window.removeEventListener('pointerup', d.onUp, true);
+      window.removeEventListener('pointercancel', d.onUp, true);
+    } catch {}
+    d.resizerEl?.classList?.remove('is-resizing');
+  }
+
+  function cleanupSlimScroll(stateKey) {
+    state[stateKey]?.cleanup?.();
+    state[stateKey] = null;
+  }
+
+  function closeUsageStatsModal() {
+    cleanupUsageStatsDrag();
+    cleanupSlimScroll('modalSlimScrollState');
+    state.usageStats.open = false;
+    document.getElementById('aq-usage-stats-modal')?.remove();
+  }
+
+  function requestUsageStatsHistory() {
+    const us = state.usageStats;
+    const reqId = `hist-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    us.historyRequestId = reqId;
+    us.historyLoading = true;
+    us.historyError = '';
+    renderUsageStatsModal();
+    const ok = sendUsageStatsAction({
+      type: 'get-history',
+      requestId: reqId,
+      email: us.historyEmail,
+      window: us.historyWindow,
+    });
+    if (!ok) {
+      us.historyLoading = false;
+      us.historyError = '后台守护进程未连接，请确认注入器运行正常';
+      renderUsageStatsModal();
+    }
+  }
+
+  function requestUsageStatsTimeRange({ forceRefresh = false } = {}) {
+    const us = state.usageStats;
+    const reqId = `use-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    us.usageRequestId = reqId;
+    us.usageLoading = true;
+    us.usageError = '';
+    renderUsageStatsModal();
+    let startMs = 0;
+    let endMs = 0;
+    if (us.usagePreset === 'custom') {
+      if (us.customStartDate) {
+        const s = Date.parse(`${us.customStartDate}T00:00:00`);
+        if (Number.isFinite(s)) startMs = s;
+      }
+      if (us.customEndDate) {
+        const e = Date.parse(`${us.customEndDate}T23:59:59.999`);
+        if (Number.isFinite(e)) endMs = e;
+      }
+    }
+    const ok = sendUsageStatsAction({
+      type: 'query-usage',
+      requestId: reqId,
+      preset: us.usagePreset,
+      startMs,
+      endMs,
+      forceRefresh,
+    });
+    if (!ok) {
+      us.usageLoading = false;
+      us.usageError = '后台守护进程未连接，请确认注入器运行正常';
+      renderUsageStatsModal();
+    }
+  }
+
+  function openUsageStatsModal({ tab = 'history', email = null } = {}) {
+    closeKeySettingsModal();
+    const us = state.usageStats;
+    us.open = true;
+    us.tab = tab === 'usage' ? 'usage' : 'history';
+    if (email !== null && email !== undefined) {
+      us.historyEmail = String(email || '').trim().toLowerCase();
+    }
+    if (!us.customStartDate || !us.customEndDate) {
+      const now = new Date();
+      const weekAgo = new Date(now.getTime() - 6 * 24 * 3600 * 1000);
+      const toYmd = (d) =>
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      us.customStartDate = toYmd(weekAgo);
+      us.customEndDate = toYmd(now);
+    }
+
+    let overlay = document.getElementById('aq-usage-stats-modal');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'aq-usage-stats-modal';
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.setAttribute('aria-label', '额度与消耗统计');
+      overlay.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
+        const tblResizer = ev.target?.closest?.('[data-aq-us-tbl-top-resizer]');
+        const dlgResizer = ev.target?.closest?.('[data-aq-us-dlg-resize]');
+        const hdrEl = ev.target?.closest?.('.aq-us-hdr, .aq-us-toolbar');
+        const interactive = ev.target?.closest?.('button, input, select, a, [data-aq-us-tab]');
+        if (!tblResizer && !dlgResizer && !(hdrEl && !interactive)) return;
+
+        const dialog = overlay.querySelector('.aq-us-dialog');
+        if (!dialog) return;
+        cleanupUsageStatsDrag();
+        ev.preventDefault();
+
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const dRect = dialog.getBoundingClientRect();
+        const beginDrag = (resizerEl, onMove, markBodyResizing = false) => {
+          if (markBodyResizing) document.body.classList.add('aq-us-resizing');
+          resizerEl?.classList?.add('is-resizing');
+          const onUp = () => cleanupUsageStatsDrag();
+          state.usageStatsDrag = { resizerEl, onMove, onUp };
+          window.addEventListener('pointermove', onMove, true);
+          window.addEventListener('pointerup', onUp, true);
+          window.addEventListener('pointercancel', onUp, true);
+        };
+
+        if (tblResizer) {
+          const bodyEl = overlay.querySelector('.aq-us-body');
+          const toolbarEl = overlay.querySelector('.aq-us-toolbar');
+          const cardsEl = overlay.querySelector('.aq-us-grid-cards');
+          if (!cardsEl || !bodyEl) return;
+          const startH = Math.round(cardsEl.getBoundingClientRect().height);
+          const bodyCS = getComputedStyle(bodyEl);
+          const padY = (parseFloat(bodyCS.paddingTop) || 0) + (parseFloat(bodyCS.paddingBottom) || 0);
+          const bodyInnerH = Math.round(bodyEl.clientHeight - padY);
+          const toolbarH = Math.round(toolbarEl?.getBoundingClientRect().height || 0);
+          const maxCardsH = Math.max(168, bodyInnerH - toolbarH - 24 - 156);
+          beginDrag(
+            tblResizer,
+            (me) => {
+              const nextH = Math.max(168, Math.min(maxCardsH, Math.round(startH + (me.clientY - startY))));
+              us.historyCardsHeight = nextH;
+              syncUsageStatsCardsLayout(overlay);
+            },
+            true
+          );
+          return;
+        }
+
+        if (dlgResizer) {
+          const dir = dlgResizer.getAttribute('data-aq-us-dlg-resize') || 'se';
+          const hasN = dir.includes('n');
+          const hasS = dir.includes('s');
+          const hasW = dir.includes('w');
+          const hasE = dir.includes('e');
+          const startW = Math.round(dRect.width);
+          const startH = Math.round(dRect.height);
+          const startOx = us.dialogOffsetX || 0;
+          const startOy = us.dialogOffsetY || 0;
+          beginDrag(
+            dlgResizer,
+            (me) => {
+              const dx = me.clientX - startX;
+              const dy = me.clientY - startY;
+              const maxW = Math.max(460, window.innerWidth - 24);
+              const maxH = Math.max(300, window.innerHeight - 24);
+              let nextW = startW;
+              let nextH = startH;
+              if (hasE) nextW = Math.max(460, Math.min(maxW, Math.round(startW + dx)));
+              else if (hasW) nextW = Math.max(460, Math.min(maxW, Math.round(startW - dx)));
+              if (hasS) nextH = Math.max(300, Math.min(maxH, Math.round(startH + dy)));
+              else if (hasN) nextH = Math.max(300, Math.min(maxH, Math.round(startH - dy)));
+
+              const dw = nextW - startW;
+              const dh = nextH - startH;
+              const nx = Math.round(startOx + ((hasE ? dw : 0) - (hasW ? dw : 0)) / 2);
+              const ny = Math.round(startOy + ((hasS ? dh : 0) - (hasN ? dh : 0)) / 2);
+
+              us.dialogWidth = nextW;
+              us.dialogHeight = nextH;
+              us.dialogOffsetX = nx;
+              us.dialogOffsetY = ny;
+              dialog.style.width = `${nextW}px`;
+              dialog.style.height = `${nextH}px`;
+              dialog.style.maxHeight = `${maxH}px`;
+              dialog.style.transform = nx || ny ? `translate3d(${nx}px, ${ny}px, 0)` : '';
+              syncUsageStatsCardsLayout(overlay);
+            },
+            true
+          );
+          return;
+        }
+
+        if (hdrEl && !interactive) {
+          const startOx = us.dialogOffsetX || 0;
+          const startOy = us.dialogOffsetY || 0;
+          beginDrag(null, (me) => {
+            const dx = me.clientX - startX;
+            const dy = me.clientY - startY;
+            const maxOx = Math.max(0, Math.round((window.innerWidth - dRect.width) / 2));
+            const maxOy = Math.max(0, Math.round((window.innerHeight - dRect.height) / 2));
+            const nx = Math.max(-maxOx, Math.min(maxOx, Math.round(startOx + dx)));
+            const ny = Math.max(-maxOy, Math.min(maxOy, Math.round(startOy + dy)));
+            us.dialogOffsetX = nx;
+            us.dialogOffsetY = ny;
+            dialog.style.transform = `translate3d(${nx}px, ${ny}px, 0)`;
+          });
+        }
+      });
+      overlay.addEventListener('dblclick', (ev) => {
+        if (ev.target?.closest?.('[data-aq-us-tbl-top-resizer]')) {
+          ev.stopPropagation();
+          us.historyCardsHeight = 0;
+          renderUsageStatsModal();
+          return;
+        }
+        const dlgResizer = ev.target?.closest?.('[data-aq-us-dlg-resize]');
+        if (dlgResizer) {
+          ev.stopPropagation();
+          us.dialogWidth = 0;
+          us.dialogHeight = 0;
+          us.dialogOffsetX = 0;
+          us.dialogOffsetY = 0;
+          renderUsageStatsModal();
+          return;
+        }
+        const hdrEl = ev.target?.closest?.('.aq-us-hdr');
+        if (hdrEl && !ev.target?.closest?.('button, input, select, a, [data-aq-us-tab]')) {
+          us.dialogOffsetX = 0;
+          us.dialogOffsetY = 0;
+          renderUsageStatsModal();
+        }
+      });
+      overlay.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (ev.target === overlay || ev.target?.closest?.('[data-aq-us-close]')) {
+          closeUsageStatsModal();
+          return;
+        }
+        const tabBtn = ev.target?.closest?.('[data-aq-us-tab]');
+        if (tabBtn) {
+          const nextTab = tabBtn.getAttribute('data-aq-us-tab') || 'history';
+          if (us.tab !== nextTab) {
+            us.tab = nextTab;
+            if (nextTab === 'history') requestUsageStatsHistory();
+            else requestUsageStatsTimeRange();
+          }
+          return;
+        }
+        const curBtn = ev.target?.closest?.('[data-aq-us-currency]');
+        if (curBtn) {
+          us.currency = us.currency === 'usd' ? 'cny' : 'usd';
+          renderUsageStatsModal();
+          return;
+        }
+        if (ev.target?.closest?.('[data-aq-us-refresh]')) {
+          if (us.tab === 'history') requestUsageStatsHistory();
+          else requestUsageStatsTimeRange({ forceRefresh: true });
+          return;
+        }
+        const winBtn = ev.target?.closest?.('[data-aq-us-win]');
+        if (winBtn) {
+          const nextWin = winBtn.getAttribute('data-aq-us-win') || 'all';
+          if (us.historyWindow !== nextWin) {
+            us.historyWindow = nextWin;
+            requestUsageStatsHistory();
+          }
+          return;
+        }
+        const pickEmailEl = ev.target?.closest?.('[data-aq-us-pick-email]');
+        if (pickEmailEl) {
+          const picked = String(pickEmailEl.getAttribute('data-aq-us-pick-email') || '').trim().toLowerCase();
+          us.historyEmail = us.historyEmail === picked ? '' : picked;
+          requestUsageStatsHistory();
+          return;
+        }
+        const presetBtn = ev.target?.closest?.('[data-aq-us-preset]');
+        if (presetBtn) {
+          const nextPreset = presetBtn.getAttribute('data-aq-us-preset') || '7d';
+          if (us.usagePreset !== nextPreset) {
+            us.usagePreset = nextPreset;
+            requestUsageStatsTimeRange();
+          }
+          return;
+        }
+        const metricBtn = ev.target?.closest?.('[data-aq-us-metric]');
+        if (metricBtn) {
+          const nextMetric = metricBtn.getAttribute('data-aq-us-metric') || 'cost';
+          if (us.metric !== nextMetric) {
+            us.metric = nextMetric;
+            renderUsageStatsModal();
+          }
+          return;
+        }
+        const delBtn = ev.target?.closest?.('[data-aq-us-del-id]');
+        if (delBtn) {
+          const id = delBtn.getAttribute('data-aq-us-del-id') || '';
+          const recEmail = delBtn.getAttribute('data-aq-us-del-email') || '';
+          if (id && recEmail) {
+            const reqId = `del-${Date.now()}`;
+            us.historyRequestId = reqId;
+            sendUsageStatsAction({
+              type: 'delete-history-item',
+              requestId: reqId,
+              email: recEmail,
+              id,
+              filterEmail: us.historyEmail,
+              filterWindow: us.historyWindow,
+            });
+          }
+        }
+      });
+      overlay.addEventListener('change', (ev) => {
+        ev.stopPropagation();
+        if (ev.target?.matches?.('[data-aq-us-email-select]')) {
+          us.historyEmail = String(ev.target.value || '').trim().toLowerCase();
+          requestUsageStatsHistory();
+        } else if (ev.target?.matches?.('[data-aq-us-date-start]')) {
+          us.customStartDate = String(ev.target.value || '');
+          if (us.usagePreset === 'custom') requestUsageStatsTimeRange();
+        } else if (ev.target?.matches?.('[data-aq-us-date-end]')) {
+          us.customEndDate = String(ev.target.value || '');
+          if (us.usagePreset === 'custom') requestUsageStatsTimeRange();
+        }
+      });
+      overlay.addEventListener('keydown', (ev) => {
+        ev.stopPropagation();
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeUsageStatsModal();
+        }
+      });
+      document.body.appendChild(overlay);
+    }
+    mountSlimScroll('modalSlimScrollState', overlay, {
+      getThumbHost: () => overlay.querySelector('.aq-us-dialog'),
+      ignoreSelector: 'select, textarea, input[type="date"], [data-aq-scroll-native]',
+      resolveMeta: (el) => {
+        if (!el?.classList) return null;
+        if (el.classList.contains('aq-us-grid-cards')) {
+          const hasHoriz = el.scrollWidth > el.clientWidth + 1;
+          const hasVert = el.scrollHeight > el.clientHeight + 2;
+          return { key: 'us-cards', allowX: true, allowY: !hasHoriz && hasVert, wheelYToX: hasHoriz, insetRight: 2, insetBottom: 1 };
+        }
+        if (el.classList.contains('aq-us-table-wrap')) {
+          return { key: 'us-tbl', allowX: true, allowY: true, insetRight: 3, insetBottom: 2 };
+        }
+        if (el.classList.contains('aq-us-body') && !el.querySelector('[data-aq-us-history-sec]')) {
+          return { key: 'us-body', allowY: true, insetRight: 3 };
+        }
+        return null;
+      },
+    });
+
+    if (us.tab === 'history') requestUsageStatsHistory();
+    else requestUsageStatsTimeRange();
+  }
+
+  function renderUsageStatsHistoryTabHtml(us) {
+    const data = us.historyData;
+    const cur = us.currency;
+    const moneyOf = (cny, usd) => formatCompactMoney(cur === 'usd' ? usd : cny, cur);
+
+    const acctMap = new Map();
+    for (const a of Array.isArray(state.accounts) ? state.accounts : []) {
+      const norm = String(a?.email || '').trim().toLowerCase();
+      if (norm) acctMap.set(norm, a.email);
+    }
+    for (const a of Array.isArray(data?.accounts) ? data.accounts : []) {
+      const norm = String(a?.normEmail || a?.email || '').trim().toLowerCase();
+      if (norm && !acctMap.has(norm)) acctMap.set(norm, a.email || norm);
+    }
+    const emailOptions = [
+      `<option value=""${!us.historyEmail ? ' selected' : ''}>全部账号 (${acctMap.size})</option>`,
+      ...[...acctMap.entries()].map(
+        ([norm, display]) =>
+          `<option value="${escapeHtml(norm)}"${us.historyEmail === norm ? ' selected' : ''}>${escapeHtml(display)}</option>`
+      ),
+    ].join('');
+
+    const winPills = [
+      ['all', '全部窗口'],
+      ['5h', '5h 额度'],
+      ['weekly', '周额度'],
+    ]
+      .map(
+        ([val, lbl]) =>
+          `<button type="button" class="aq-us-pill${us.historyWindow === val ? ' is-active' : ''}" data-aq-us-win="${val}">${lbl}</button>`
+      )
+      .join('');
+
+    const toolbarHtml = `
+      <div class="aq-us-toolbar">
+        <div class="aq-us-filter-group">
+          <select class="aq-us-select" data-aq-us-email-select="1" aria-label="按账号筛选">${emailOptions}</select>
+          <div class="aq-us-pills">${winPills}</div>
+        </div>
+        <span class="aq-us-sec-sub"><span class="aq-qcap-dot"></span>实测（100%→0%） · 推算（按成本占比折算，金额为主标尺）</span>
+      </div>
+    `;
+
+    if (us.historyLoading && !data) {
+      return `${toolbarHtml}<div class="aq-us-empty">正在加载账户额度历史…</div>`;
+    }
+    if (us.historyError) {
+      return `${toolbarHtml}<div class="aq-us-empty">${escapeHtml(us.historyError)}</div>`;
+    }
+
+    const summaries = Array.isArray(data?.summaries) ? data.summaries : [];
+    const records = Array.isArray(data?.records) ? data.records : [];
+    const activeNormEmail = String(resolveActiveAccountEmail() || '').trim().toLowerCase();
+    const savedOrder = new Map();
+    (Array.isArray(state.accounts) ? state.accounts : []).forEach((a, idx) => {
+      const n = String(a?.email || '').trim().toLowerCase();
+      if (n && !savedOrder.has(n)) savedOrder.set(n, idx);
+    });
+
+    // Group summaries by Account -> Model Pool -> [5h, weekly]
+    const accountGroups = new Map();
+    for (let i = 0; i < summaries.length; i++) {
+      const s = summaries[i];
+      const norm = String(s.normEmail || s.email || '').trim().toLowerCase();
+      if (!norm) continue;
+      let ag = accountGroups.get(norm);
+      if (!ag) {
+        ag = {
+          normEmail: norm,
+          email: s.email || norm,
+          planName: s.planName || '',
+          isCurrent: Boolean(activeNormEmail && norm === activeNormEmail),
+          pools: new Map(),
+        };
+        accountGroups.set(norm, ag);
+      }
+      if (!ag.planName && s.planName) ag.planName = s.planName;
+      let pg = ag.pools.get(s.poolKey);
+      if (!pg) {
+        pg = {
+          poolKey: s.poolKey,
+          groupName: s.groupName || '',
+          items: [],
+          latestTs: 0,
+        };
+        ag.pools.set(s.poolKey, pg);
+      }
+      pg.items.push(s);
+      if (Number(s.measuredAt) > pg.latestTs) pg.latestTs = Number(s.measuredAt);
+    }
+
+    const sortedAcctCards = [...accountGroups.values()].sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      const oa = savedOrder.has(a.normEmail) ? savedOrder.get(a.normEmail) : 9999;
+      const ob = savedOrder.has(b.normEmail) ? savedOrder.get(b.normEmail) : 9999;
+      if (oa !== ob) return oa - ob;
+      return a.email.localeCompare(b.email);
+    });
+
+    const cardsPaneH = us.historyCardsHeight > 0 ? Math.round(us.historyCardsHeight) : 0;
+    const cardsStyleAttr = cardsPaneH > 0 ? ` style="height:${cardsPaneH}px;max-height:${cardsPaneH}px"` : '';
+    const summaryCardsHtml =
+      sortedAcctCards.length > 0
+        ? `<div class="aq-us-grid-cards"${cardsStyleAttr}>${sortedAcctCards
+            .map((ag) => {
+              const poolBlocks = [...ag.pools.values()]
+                .map((pg) => {
+                  const orderedWins = pg.items
+                    .slice()
+                    .sort((a, b) => (a.window === '5h' ? 0 : 1) - (b.window === '5h' ? 0 : 1));
+                  const winBoxes = orderedWins
+                    .map((s) => {
+                      const winLbl = s.window === '5h' ? '5h 满额' : '周满额';
+                      const isActual = s.status === 'actual';
+                      const isDrift = s.source === 'drift-est';
+                      const badgeCls = isDrift
+                        ? 'is-drift'
+                        : isActual
+                          ? 'is-actual'
+                          : s.status === 'est'
+                            ? 'is-est'
+                            : 'is-tracking';
+                      const badgeText = isDrift
+                        ? '疑似调额'
+                        : isActual
+                          ? '实测'
+                          : s.status === 'est'
+                            ? '推算'
+                            : '追踪中';
+                      const mainMoney = s.status === 'none' ? '—' : moneyOf(s.fullCny, s.fullUsd);
+                      const mainTok =
+                        s.status === 'none' ? '待消耗 ≥1%' : `参考 ${formatCompactTokensShort(s.fullTokens)}`;
+                      const subBits = [];
+                      if (s.currentUsed && s.currentUsed.tokens > 0) {
+                        subBits.push(`已用 ${moneyOf(s.currentUsed.cny, s.currentUsed.usd)}`);
+                      } else {
+                        subBits.push('本周期未用');
+                      }
+                      if (Number(s.cacheHitRate) > 0) {
+                        subBits.push(`缓存 ${(s.cacheHitRate * 100).toFixed(0)}%`);
+                      }
+                      return `
+                        <div class="aq-us-win-box">
+                          <div class="aq-us-card-top">
+                            <span>${winLbl}</span>
+                            <span class="aq-us-badge ${badgeCls}">${badgeText}</span>
+                          </div>
+                          <div class="aq-us-cap-hero">
+                            <span class="aq-us-cap-money">${escapeHtml(mainMoney)}</span>
+                            <span class="aq-us-cap-tok">${escapeHtml(mainTok)}</span>
+                          </div>
+                          <div class="aq-us-kpi-sub">${escapeHtml(subBits.join(' · '))}</div>
+                        </div>
+                      `;
+                    })
+                    .join('');
+                  const tsText = pg.latestTs > 0 ? `更新 ${formatShortDateTime(pg.latestTs)}` : '';
+                  return `
+                    <div class="aq-us-pool-blk">
+                      <div class="aq-us-pool-hdr">
+                        <span class="aq-us-pool-name">${escapeHtml(shortMatrixPoolLabel(pg.poolKey, pg.groupName))}</span>
+                        ${tsText ? `<span class="aq-us-kpi-sub">${escapeHtml(tsText)}</span>` : ''}
+                      </div>
+                      <div class="aq-us-win-grid${orderedWins.length === 1 ? ' is-one' : ''}">${winBoxes}</div>
+                    </div>
+                  `;
+                })
+                .join('');
+              const pickHint = us.historyEmail === ag.normEmail ? '点击恢复查看全部账号' : '点击仅查看该账号记录';
+              return `
+                <div class="aq-us-acct-card${ag.isCurrent ? ' is-current' : ''}">
+                  <div class="aq-us-acct-hdr" data-aq-us-pick-email="${escapeHtml(ag.normEmail)}" title="${pickHint}">
+                    <span class="aq-us-acct-id">
+                      <span class="aq-us-acct-dot" aria-hidden="true"></span>
+                      <span class="aq-us-acct-email" title="${escapeHtml(ag.email)}">${escapeHtml(ag.email)}</span>
+                    </span>
+                    <span class="aq-us-acct-tags">
+                      ${ag.planName ? `<span class="aq-qp-badge">${escapeHtml(ag.planName)}</span>` : ''}
+                      ${ag.isCurrent ? '<span class="aq-us-cur-tag">当前</span>' : ''}
+                    </span>
+                  </div>
+                  <div class="aq-us-acct-body">${poolBlocks}</div>
+                </div>
+              `;
+            })
+            .join('')}</div>`
+        : '';
+
+    const hasDeletable = records.some((r) => !r.isActive);
+    const tableBodyHtml =
+      records.length > 0
+        ? `
+          <div class="aq-us-table-wrap is-history-wrap" data-aq-us-history-wrap="1">
+            <table class="aq-us-table">
+              <thead>
+                <tr>
+                  <th>周期时间</th>
+                  <th>账号 / 套餐</th>
+                  <th>池 / 窗口</th>
+                  <th>类型</th>
+                  <th>消耗区间</th>
+                  <th class="is-num">已用</th>
+                  <th class="is-num">满额金额</th>
+                  <th class="is-num">参考 Token</th>
+                  <th class="is-num">缓存</th>
+                  ${hasDeletable ? '<th style="width:24px;padding:4px 6px 4px 2px"></th>' : ''}
+                </tr>
+              </thead>
+              <tbody>
+                ${records
+                  .map((r) => {
+                    const isActual = r.mode === 'actual';
+                    const isTrack = r.mode === 'tracking';
+                    const badgeCls = isActual ? 'is-actual' : isTrack ? 'is-tracking' : 'is-est';
+                    const badgeText = r.isActive
+                      ? isTrack
+                        ? '进行中'
+                        : '进行中·推算'
+                      : isActual
+                        ? '实测'
+                        : '推算';
+                    const spanStr = `${Math.round((Number(r.startFrac) || 0) * 100)}% → ${Math.round((Number(r.endFrac) || 0) * 100)}%`;
+                    const usedStr = `${moneyOf(r.usedCny, r.usedUsd)} · ${formatCompactTokensShort(r.usedTokens)}`;
+                    const fullMoneyStr = r.fullUsd > 0 ? moneyOf(r.fullCny, r.fullUsd) : '—';
+                    const fullTokStr = r.fullTokens > 0 ? formatCompactTokensShort(r.fullTokens) : '—';
+                    const cacheStr = Number(r.cacheHitRate) > 0 ? `${(r.cacheHitRate * 100).toFixed(0)}%` : '—';
+                    const delTdHtml = hasDeletable
+                      ? `<td style="width:24px;padding:4px 6px 4px 2px;text-align:center">${
+                          r.isActive
+                            ? ''
+                            : `<button type="button" class="aq-us-del-btn" data-aq-us-del-id="${escapeHtml(r.id)}" data-aq-us-del-email="${escapeHtml(r.normEmail || r.email)}" title="删除此条记录" aria-label="删除">×</button>`
+                        }</td>`
+                      : '';
+                    return `
+                      <tr>
+                        <td>${escapeHtml(formatShortDateTime(r.endTs || r.startTs))}</td>
+                        <td class="aq-us-tbl-email" title="${escapeHtml(r.email)}">${escapeHtml(r.email.length > 22 ? `${r.email.slice(0, 21)}…` : r.email)}${r.planName ? ` <span class="aq-qp-badge">${escapeHtml(r.planName)}</span>` : ''}</td>
+                        <td>${escapeHtml(shortMatrixPoolLabel(r.poolKey, r.groupName))} · ${r.window === '5h' ? '5h' : '周'}</td>
+                        <td><span class="aq-us-badge ${badgeCls}">${badgeText}</span></td>
+                        <td>${escapeHtml(spanStr)}</td>
+                        <td class="is-num">${escapeHtml(usedStr)}</td>
+                        <td class="is-num" style="font-weight:600">${escapeHtml(fullMoneyStr)}</td>
+                        <td class="is-num" style="opacity:0.75">${escapeHtml(fullTokStr)}</td>
+                        <td class="is-num">${cacheStr}</td>
+                        ${delTdHtml}
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+        : `<div class="aq-us-empty">
+            暂无账户额度周期记录。<br/>
+            注入器会自动追踪当前登录账号的实时消耗：周期内消耗达到 <strong>1%</strong> 即生成<strong>推算</strong>满额，从 <strong>100% 连续用至 0%</strong> 自动记录为官方<strong>实测</strong>并归档至此处。
+          </div>`;
+
+    return `
+      ${toolbarHtml}
+      ${summaryCardsHtml}
+      <div class="aq-us-sec is-history-sec" data-aq-us-history-sec="1">
+        ${sortedAcctCards.length > 0 ? '<div class="aq-us-tbl-top-resizer" data-aq-us-tbl-top-resizer="1" title="拖动调整上方账号卡片与历史列表高度比例，双击恢复默认"></div>' : ''}
+        <div class="aq-us-sec-hdr">
+          <span>周期历史记录</span>
+          <span class="aq-us-sec-sub">共 ${records.length} 条</span>
+        </div>
+        ${tableBodyHtml}
+      </div>
+    `;
+  }
+
+  function renderUsageStatsTimeRangeTabHtml(us) {
+    const data = us.usageData;
+    const cur = us.currency;
+    const isTokMetric = us.metric === 'tokens';
+    const moneyOf = (cny, usd) => formatCompactMoney(cur === 'usd' ? usd : cny, cur);
+    const altMoneyOf = (cny, usd) => formatCompactMoney(cur === 'usd' ? cny : usd, cur === 'usd' ? 'cny' : 'usd');
+
+    const presets = [
+      ['5h', '近 5h'],
+      ['today', '今日'],
+      ['7d', '近 7 天'],
+      ['30d', '近 30 天'],
+      ['all', '全部'],
+      ['custom', '自定义'],
+    ]
+      .map(
+        ([val, lbl]) =>
+          `<button type="button" class="aq-us-pill${us.usagePreset === val ? ' is-active' : ''}" data-aq-us-preset="${val}">${lbl}</button>`
+      )
+      .join('');
+
+    const customInputs =
+      us.usagePreset === 'custom'
+        ? `<input type="date" class="aq-us-date" data-aq-us-date-start="1" value="${escapeHtml(us.customStartDate)}" /><span>至</span><input type="date" class="aq-us-date" data-aq-us-date-end="1" value="${escapeHtml(us.customEndDate)}" />`
+        : '';
+
+    const metricPills = `
+      <div class="aq-us-pills">
+        <button type="button" class="aq-us-pill${!isTokMetric ? ' is-active' : ''}" data-aq-us-metric="cost">按金额</button>
+        <button type="button" class="aq-us-pill${isTokMetric ? ' is-active' : ''}" data-aq-us-metric="tokens">按 Token</button>
+      </div>
+    `;
+
+    const toolbarHtml = `
+      <div class="aq-us-toolbar">
+        <div class="aq-us-filter-group">
+          <div class="aq-us-pills">${presets}</div>
+          ${customInputs}
+        </div>
+        ${metricPills}
+      </div>
+    `;
+
+    if (us.usageLoading && !data) {
+      return `${toolbarHtml}<div class="aq-us-empty">正在汇总本机历史对话数据（首次扫描约需 2~3 秒，后续毫秒级缓存）…</div>`;
+    }
+    if (us.usageError) {
+      return `${toolbarHtml}<div class="aq-us-empty">${escapeHtml(us.usageError)}</div>`;
+    }
+    if (!data || !data.summary) {
+      return `${toolbarHtml}<div class="aq-us-empty">暂无统计数据</div>`;
+    }
+
+    const s = data.summary;
+    const rateNote = data.exchangeRate?.rate ? `汇率 ${Number(data.exchangeRate.rate).toFixed(2)}` : '';
+    const kpiHtml = `
+      <div class="aq-us-grid-4">
+        <div class="aq-us-card">
+          <div class="aq-us-card-top"><span>总消耗金额</span><span>${escapeHtml(rateNote)}</span></div>
+          <div class="aq-us-kpi-val">${escapeHtml(moneyOf(s.totalCny, s.totalUsd))}</div>
+          <div class="aq-us-kpi-sub">折合 ${escapeHtml(altMoneyOf(s.totalCny, s.totalUsd))} · 跨全部账号</div>
+        </div>
+        <div class="aq-us-card">
+          <div class="aq-us-card-top"><span>总 Token 消耗</span></div>
+          <div class="aq-us-kpi-val">${escapeHtml(formatCompactTokensShort(s.totalTokens))}</div>
+          <div class="aq-us-kpi-sub">输入 ${escapeHtml(formatCompactTokensShort(s.inputTokens))} · 输出 ${escapeHtml(formatCompactTokensShort(s.outputTokens))}</div>
+        </div>
+        <div class="aq-us-card">
+          <div class="aq-us-card-top"><span>平均缓存命中率</span></div>
+          <div class="aq-us-kpi-val">${(Number(s.cacheHitRate || 0) * 100).toFixed(1)}%</div>
+          <div class="aq-us-kpi-sub">缓存读 ${escapeHtml(formatCompactTokensShort(s.cachedInputTokens))} · 新输入 ${escapeHtml(formatCompactTokensShort(s.uncachedInputTokens))}</div>
+        </div>
+        <div class="aq-us-card">
+          <div class="aq-us-card-top"><span>活跃对话 / 轮次</span></div>
+          <div class="aq-us-kpi-val">${s.conversations} / ${s.turns}</div>
+          <div class="aq-us-kpi-sub">模型调用 ${s.calls} 次 · 共扫描 ${data.totalDbFiles || 0} 个会话库</div>
+        </div>
+      </div>
+    `;
+
+    const series = Array.isArray(data.series) ? data.series : [];
+    const maxVal = series.reduce((m, b) => {
+      const v = isTokMetric ? Number(b.totalTokens) || 0 : cur === 'usd' ? Number(b.usd) || 0 : Number(b.cny) || 0;
+      return v > m ? v : m;
+    }, 0);
+    const labelStep = series.length > 18 ? Math.ceil(series.length / 8) : series.length > 10 ? 2 : 1;
+
+    const chartHtml = `
+      <div class="aq-us-sec">
+        <div class="aq-us-sec-hdr">
+          <span>时段消耗趋势（${isTokMetric ? 'Token' : cur === 'usd' ? '美元' : '人民币'}）</span>
+          <span class="aq-us-sec-sub">峰值 ${escapeHtml(isTokMetric ? formatCompactTokensShort(maxVal) : formatCompactMoney(maxVal, cur))}</span>
+        </div>
+        <div class="aq-us-chart">
+          ${
+            series.length > 0
+              ? `
+                <div class="aq-us-bars">
+                  ${series
+                    .map((b) => {
+                      const v = isTokMetric
+                        ? Number(b.totalTokens) || 0
+                        : cur === 'usd'
+                          ? Number(b.usd) || 0
+                          : Number(b.cny) || 0;
+                      const hPct = maxVal > 0 && v > 0 ? Math.max(4, Math.round((v / maxVal) * 100)) : 2;
+                      const tip = `${b.label} · 金额 ${moneyOf(b.cny, b.usd)} · Token ${formatCompactTokensShort(b.totalTokens)} · ${b.calls} 次调用`;
+                      return `<div class="aq-us-bar-col" title="${escapeHtml(tip)}"><div class="aq-us-bar-fill${v <= 0 ? ' is-zero' : ''}" style="height:${hPct}%"></div></div>`;
+                    })
+                    .join('')}
+                </div>
+                <div class="aq-us-axis">
+                  ${series
+                    .map((b, idx) => {
+                      const show = idx === 0 || idx === series.length - 1 || idx % labelStep === 0;
+                      return `<span class="aq-us-axis-lbl">${show ? escapeHtml(b.label) : ''}</span>`;
+                    })
+                    .join('')}
+                </div>
+              `
+              : '<div class="aq-us-empty">该时间段暂无消耗记录</div>'
+          }
+        </div>
+      </div>
+    `;
+
+    const models = Array.isArray(data.byModel) ? data.byModel : [];
+    const modelTableHtml = `
+      <div class="aq-us-sec">
+        <div class="aq-us-sec-hdr">
+          <span>按模型消耗分布</span>
+          <span class="aq-us-sec-sub">${models.length} 个模型</span>
+        </div>
+        ${
+          models.length > 0
+            ? `
+              <div class="aq-us-table-wrap">
+                <table class="aq-us-table">
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th>占比</th>
+                      <th class="is-num">金额</th>
+                      <th class="is-num">总 Token</th>
+                      <th class="is-num">缓存命中</th>
+                      <th class="is-num">调用</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${models
+                      .map((m) => {
+                        const share = Math.round(((isTokMetric ? m.shareTokens : m.shareUsd) || 0) * 100);
+                        return `
+                          <tr>
+                            <td style="font-weight:550">${escapeHtml(m.label || m.model)}</td>
+                            <td>
+                              <span class="aq-us-share">
+                                <span class="aq-us-share-track"><span class="aq-us-share-bar" style="width:${Math.max(2, share)}%"></span></span>
+                                <span style="width:28px;text-align:right">${share}%</span>
+                              </span>
+                            </td>
+                            <td class="is-num" style="font-weight:600">${m.priced === false ? '未定价' : escapeHtml(moneyOf(m.cny, m.usd))}</td>
+                            <td class="is-num">${escapeHtml(formatCompactTokensShort(m.totalTokens))}</td>
+                            <td class="is-num">${(Number(m.cacheHitRate || 0) * 100).toFixed(0)}%</td>
+                            <td class="is-num">${m.calls}</td>
+                          </tr>
+                        `;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+            `
+            : '<div class="aq-us-empty">该时间段暂无模型调用记录</div>'
+        }
+      </div>
+    `;
+
+    return `${toolbarHtml}${kpiHtml}${chartHtml}${modelTableHtml}`;
+  }
+
+  function syncUsageStatsCardsLayout(overlay) {
+    const grid = overlay?.querySelector?.('.aq-us-grid-cards');
+    const body = overlay?.querySelector?.('.aq-us-body');
+    if (!grid || !body) return;
+    const cards = [...grid.querySelectorAll('.aq-us-acct-card')];
+    if (cards.length === 0) return;
+    const toolbarH = Math.round(overlay.querySelector('.aq-us-toolbar')?.getBoundingClientRect().height || 0);
+    const bodyCS = getComputedStyle(body);
+    const padY = (parseFloat(bodyCS.paddingTop) || 0) + (parseFloat(bodyCS.paddingBottom) || 0);
+    const padX = (parseFloat(bodyCS.paddingLeft) || 0) + (parseFloat(bodyCS.paddingRight) || 0);
+    const availW = Math.max(320, Math.round(body.clientWidth - padX));
+    const bodyInnerH = Math.max(200, Math.round(body.clientHeight - padY));
+    const maxManualCardsH = Math.max(168, bodyInnerH - toolbarH - 24 - 156);
+    const maxAutoCardsH = Math.max(168, bodyInnerH - toolbarH - 24 - 255);
+    const manualH = state.usageStats.historyCardsHeight;
+    const availH = manualH > 0 ? Math.max(168, Math.min(maxManualCardsH, Math.round(manualH))) : maxAutoCardsH;
+    const cardW = Math.min(418, availW);
+    const gap = 10;
+    const rowH = cards.reduce((m, c) => Math.max(m, Math.round(c.getBoundingClientRect().height || 0)), 164);
+    const rowsFit = availH >= 3 * rowH + 2 * gap + 4 ? 3 : availH >= 2 * rowH + gap + 4 ? 2 : 1;
+    const colsFit = Math.max(1, Math.floor((availW + gap) / (cardW + gap)));
+    const cols = Math.max(colsFit, Math.ceil(cards.length / rowsFit));
+    grid.style.gridTemplateColumns = `repeat(${cols}, ${cardW}px)`;
+    if (manualH > 0) {
+      grid.style.height = `${availH}px`;
+      grid.style.maxHeight = `${availH}px`;
+    } else {
+      grid.style.height = '';
+      grid.style.maxHeight = `${maxAutoCardsH}px`;
+    }
+  }
+
+  function renderUsageStatsModal() {
+    const overlay = document.getElementById('aq-usage-stats-modal');
+    if (!overlay || !state.usageStats.open) return;
+    const prevBodyScroll = overlay.querySelector('.aq-us-body')?.scrollTop || 0;
+    const prevCardsScrollX = overlay.querySelector('.aq-us-grid-cards')?.scrollLeft || 0;
+    const prevCardsScrollY = overlay.querySelector('.aq-us-grid-cards')?.scrollTop || 0;
+    const prevTableScroll = overlay.querySelector('[data-aq-us-history-wrap]')?.scrollTop || 0;
+    const us = state.usageStats;
+    const bodyHtml =
+      us.tab === 'history' ? renderUsageStatsHistoryTabHtml(us) : renderUsageStatsTimeRangeTabHtml(us);
+    const loading = us.tab === 'history' ? us.historyLoading : us.usageLoading;
+    const dlgStyles = [];
+    if (us.dialogWidth > 0) dlgStyles.push(`width:${Math.round(us.dialogWidth)}px`);
+    if (us.dialogHeight > 0) {
+      dlgStyles.push(`height:${Math.round(us.dialogHeight)}px`);
+      dlgStyles.push(`max-height:${Math.max(320, window.innerHeight - 24)}px`);
+    }
+    if (us.dialogOffsetX || us.dialogOffsetY) {
+      dlgStyles.push(`transform:translate3d(${Math.round(us.dialogOffsetX || 0)}px, ${Math.round(us.dialogOffsetY || 0)}px, 0)`);
+    }
+    const dlgStyleAttr = dlgStyles.length > 0 ? ` style="${dlgStyles.join(';')}"` : '';
+
+    overlay.innerHTML = `
+      <div class="aq-us-dialog"${dlgStyleAttr}>
+        <div class="aq-us-hdr" title="按住可拖动弹窗位置，双击归位">
+          <div class="aq-us-hdr-left">
+            <span class="aq-us-title">额度与消耗统计</span>
+            <div class="aq-us-tabs">
+              <button type="button" class="aq-us-tab${us.tab === 'history' ? ' is-active' : ''}" data-aq-us-tab="history">账户历史额度</button>
+              <button type="button" class="aq-us-tab${us.tab === 'usage' ? ' is-active' : ''}" data-aq-us-tab="usage">按时段总消耗</button>
+            </div>
+          </div>
+          <div class="aq-us-hdr-right">
+            <button type="button" class="aq-us-icon-btn" data-aq-us-currency="1" title="切换显示币种">${us.currency === 'usd' ? '$ 美元' : '¥ 人民币'}</button>
+            <button type="button" class="aq-us-icon-btn" data-aq-us-refresh="1" title="刷新数据" ${loading ? 'disabled' : ''}>${loading ? '刷新中…' : '刷新'}</button>
+            <button type="button" class="aq-us-icon-btn aq-us-close" data-aq-us-close="1" title="关闭" aria-label="关闭">×</button>
+          </div>
+        </div>
+        <div class="aq-us-body">${bodyHtml}</div>
+        <div class="aq-us-dlg-resizer is-n" data-aq-us-dlg-resize="n"></div>
+        <div class="aq-us-dlg-resizer is-s" data-aq-us-dlg-resize="s"></div>
+        <div class="aq-us-dlg-resizer is-w" data-aq-us-dlg-resize="w"></div>
+        <div class="aq-us-dlg-resizer is-e" data-aq-us-dlg-resize="e"></div>
+        <div class="aq-us-dlg-resizer is-nw" data-aq-us-dlg-resize="nw"></div>
+        <div class="aq-us-dlg-resizer is-ne" data-aq-us-dlg-resize="ne"></div>
+        <div class="aq-us-dlg-resizer is-sw" data-aq-us-dlg-resize="sw"></div>
+        <div class="aq-us-dlg-resizer is-se" data-aq-us-dlg-resize="se"></div>
+      </div>
+    `;
+    syncUsageStatsCardsLayout(overlay);
+    const nextBody = overlay.querySelector('.aq-us-body');
+    if (nextBody && prevBodyScroll > 0) nextBody.scrollTop = prevBodyScroll;
+    const nextCards = overlay.querySelector('.aq-us-grid-cards');
+    if (nextCards) {
+      if (prevCardsScrollX > 0) nextCards.scrollLeft = prevCardsScrollX;
+      if (prevCardsScrollY > 0) nextCards.scrollTop = prevCardsScrollY;
+    }
+    const nextWrap = overlay.querySelector('[data-aq-us-history-wrap]');
+    if (nextWrap && prevTableScroll > 0) nextWrap.scrollTop = prevTableScroll;
+  }
+
   function closeQuotaTooltip() {
     cleanupAccountDrag();
     if (state.quotaTooltipHideTimer) {
@@ -9222,6 +12410,7 @@
     const tt = document.getElementById('aq-quota-tooltip');
     if (tt) tt.removeAttribute('data-visible');
     state.quotaTooltipAnchor = null;
+    hideQuotaCapTooltip();
     hideAccountQuotaTooltip();
   }
 
@@ -9539,6 +12728,9 @@
       }
       if (!quotaRes.ok) {
         if (quotaRes.status === 401) got401 = true;
+        if (quotaRes.status === 404 || quotaRes.status === 405 || quotaRes.status === 501) {
+          state.quotaCompatBrokenReason = `RetrieveUserQuotaSummary 接口已变更或移除 (HTTP ${quotaRes.status})`;
+        }
         throw new Error(`HTTP ${quotaRes.status}`);
       }
       const json = await quotaRes.json();
@@ -9549,12 +12741,15 @@
         state.quotaFetchedAt = doneAt;
         if (force) state.quotaForceFetchedAt = doneAt;
         state.quotaError = '';
+        state.quotaCompatBrokenReason = '';
         if (state.quota401RetryTimer) {
           clearTimeout(state.quota401RetryTimer);
           state.quota401RetryTimer = null;
         }
         syncCurrentAccountQuotaSnapshot();
         void maybeRunKeepAlives();
+      } else {
+        state.quotaCompatBrokenReason = 'RetrieveUserQuotaSummary 返回结构缺少 groups 数组';
       }
     } catch (err) {
       state.quotaError = String(err?.message || '获取失败');
@@ -9589,7 +12784,7 @@
   }
 
   const TRANSLATE_SKIP_SELECTOR =
-    '[data-markdown-root], [data-testid="user-message"], [data-testid="user-message-content"], [data-lexical-editor], [data-testid="model-selector-trigger"], [data-aq-turn-usage], [data-aq-thinking-btn], [data-aq-thinking-card], [data-aq-native-menu-ext], [data-aq-settings-ext], [data-aq-titlebar-detach-btn], .aq-conv-width-resizer, #aq-turn-tooltip, #aq-context-tooltip, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-key-settings-modal, #aq-batch-wake-panel, #aq-batch-toast, #aq-file-toast, #aq-window-toast, #aq-titlebar-tooltip, #aq-context-chip, #aq-quota-chip, #aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-conv-drag-ghost, code, pre, script, style, .codicon, .google-symbols, .agy-sidebar-row';
+    '[data-markdown-root], [data-testid="user-message"], [data-testid="user-message-content"], [data-lexical-editor], [data-testid="model-selector-trigger"], [data-aq-turn-usage], [data-aq-thinking-btn], [data-aq-thinking-card], [data-aq-native-menu-ext], [data-aq-settings-ext], [data-aq-titlebar-detach-btn], .aq-conv-width-resizer, #aq-turn-tooltip, #aq-context-tooltip, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-qcap-tooltip, #aq-key-settings-modal, #aq-usage-stats-modal, #aq-batch-wake-panel, #aq-batch-toast, #aq-file-toast, #aq-window-toast, #aq-compat-fallback-pill, #aq-titlebar-tooltip, #aq-context-chip, #aq-quota-chip, #aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-conv-drag-ghost, code, pre, script, style, .codicon, .google-symbols, .agy-sidebar-row';
 
   const CHROME_ROOT_SELECTOR = [
     '.settings-modal-container',
@@ -9756,6 +12951,19 @@
           );
         } else {
           ctrlCache.set(ctrl, sig);
+        }
+      }
+
+      if (translateUiText('Conversations', false)) {
+        const standaloneSpans = document.querySelectorAll(
+          '[data-testid="section-header"][data-section-id="standalone"] h2 span'
+        );
+        for (let i = 0; i < standaloneSpans.length; i++) {
+          const sp = standaloneSpans[i];
+          const cur = (sp.textContent || '').trim();
+          if (cur === 'Conversations' || cur === '对话') {
+            sp.textContent = '无项目对话';
+          }
         }
       }
     } finally {
@@ -11273,6 +14481,7 @@
       // Only list primary / sidebar-visible conversations inside smart & recent groups
       const canShowUnindexed = Boolean((hasLiveComposer || hasOptimistic) && (!meta || meta.isPrimary) && !meta?.archived);
       if (!(cid in domStatus) && !(meta?.isPrimary && !meta?.archived) && !canShowUnindexed) continue;
+      if (state.hasReduxTrajSource && !meta && !canShowUnindexed) continue;
 
       const dInfo = domInfo[cid];
       const title =
@@ -11315,18 +14524,300 @@
     });
 
     recentCandidates.sort((a, b) => {
-      if ((b.lastUserInputMs || 0) !== (a.lastUserInputMs || 0)) {
-        return (b.lastUserInputMs || 0) - (a.lastUserInputMs || 0);
+      const ta = a.lastUserInputMs || a.lastModifiedMs || 0;
+      const tb = b.lastUserInputMs || b.lastModifiedMs || 0;
+      if (tb !== ta) return tb - ta;
+      if ((b.lastModifiedMs || 0) !== (a.lastModifiedMs || 0)) {
+        return (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0);
       }
       return a.domIndex - b.domIndex;
     });
-    const recentItems = recentCandidates.slice(0, 10);
+    const recentItems = recentCandidates.slice(0, 20);
     state.latestSidebarDomInfo = domInfo;
 
     return { statusById, activeItems, recentItems };
   }
 
+  function parseTrajectoryTimestampMs(val) {
+    if (!val) return 0;
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    if (typeof val === 'string') return Date.parse(val) || 0;
+    if (typeof val === 'object' && val.seconds != null) {
+      const sec = Number(val.seconds);
+      const nanos = Number(val.nanos || 0);
+      if (Number.isFinite(sec) && sec > 0) {
+        return Math.round(sec * 1000 + (Number.isFinite(nanos) ? nanos / 1e6 : 0));
+      }
+    }
+    return 0;
+  }
+
+  function findNativeReduxStore() {
+    if (state.nativeReduxStore && typeof state.nativeReduxStore.getState === 'function') {
+      return state.nativeReduxStore;
+    }
+    try {
+      const rootEl = document.getElementById('root') || document.body?.firstElementChild;
+      if (!rootEl) return null;
+      const fk = Object.keys(rootEl).find(
+        (k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber')
+      );
+      if (!fk) return null;
+      const stack = [{ node: rootEl[fk], depth: 0 }];
+      let visited = 0;
+      while (stack.length > 0 && visited < 120) {
+        const { node, depth } = stack.pop();
+        if (!node) continue;
+        visited += 1;
+        const mp = node.memoizedProps;
+        if (mp && typeof mp === 'object') {
+          const cand = mp.store || mp.value?.store;
+          if (cand && typeof cand.getState === 'function' && typeof cand.subscribe === 'function') {
+            state.nativeReduxStore = cand;
+            ensureReduxTrajectorySubscription(cand);
+            return cand;
+          }
+        }
+        if (node.sibling) stack.push({ node: node.sibling, depth });
+        if (node.child && depth < 30) stack.push({ node: node.child, depth: depth + 1 });
+      }
+    } catch {}
+    return null;
+  }
+
+  function ensureReduxTrajectorySubscription(store) {
+    if (!store || state.reduxUnsubscribe || state.disposed) return;
+    try {
+      const st0 = store.getState?.() || {};
+      state.lastReduxSummariesRef = st0.trajectorySummaries?.summaries || null;
+      state.lastReduxExtSummariesRef = st0.trajectorySummaries?.externalSummaries || null;
+      state.lastReduxProjectsRef = st0.sidebarProjects?.projects || null;
+      state.reduxUnsubscribe = store.subscribe(() => {
+        if (!isInstanceAlive()) return;
+        const st = store.getState?.() || {};
+        const sums = st.trajectorySummaries?.summaries || null;
+        const ext = st.trajectorySummaries?.externalSummaries || null;
+        const projs = st.sidebarProjects?.projects || null;
+        if (
+          sums === state.lastReduxSummariesRef &&
+          ext === state.lastReduxExtSummariesRef &&
+          projs === state.lastReduxProjectsRef
+        ) {
+          return;
+        }
+        state.lastReduxSummariesRef = sums;
+        state.lastReduxExtSummariesRef = ext;
+        state.lastReduxProjectsRef = projs;
+        if (state.reduxSyncTimer) return;
+        state.reduxSyncTimer = setTimeout(() => {
+          state.reduxSyncTimer = null;
+          if (!isInstanceAlive()) return;
+          syncTrajectoryMetadataFromRedux();
+        }, 100);
+      });
+    } catch {}
+  }
+
+  function applyTrajectorySummaryMap(map, projectNameById = null, nonDaemonTaskCids = state.nonDaemonBgTaskCids) {
+    const activeCidLower = extractCascadeId().toLowerCase();
+    const nextById = Object.create(null);
+    const sideQuestionCids = new Set();
+
+    for (const entry of Object.values(map)) {
+      const sqIds = entry?.annotations?.sideQuestionCascadeIds;
+      if (Array.isArray(sqIds)) {
+        for (let i = 0; i < sqIds.length; i++) {
+          const sq = String(sqIds[i] || '').trim().toLowerCase();
+          if (sq) sideQuestionCids.add(sq);
+        }
+      }
+    }
+
+    for (const [cid, entry] of Object.entries(map)) {
+      if (!/^[0-9a-f-]{36}$/i.test(cid) || !entry || typeof entry !== 'object') continue;
+      const key = cid.toLowerCase();
+      if (state.hiddenKeepAliveCids.has(key)) continue;
+      const serverTitle = String(entry.annotations?.title || entry.summary || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const localRename = state.localRenamedTitleById[key] || null;
+      if (localRename && entry.annotations?.title === localRename.title) {
+        delete state.localRenamedTitleById[key];
+      }
+      const title =
+        localRename && Date.now() - localRename.at < 30_000 ? localRename.title : serverTitle;
+      const tMeta = entry.trajectoryMetadata || {};
+      const projId = String(tMeta.projectId || '').trim();
+      const mappedProj =
+        projId && projId !== 'outside-of-project' && projectNameById?.get(projId)
+          ? projectNameById.get(projId)
+          : '';
+      const wsList = Array.isArray(entry.workspaces) && entry.workspaces.length > 0
+        ? entry.workspaces
+        : Array.isArray(tMeta.workspaces)
+          ? tMeta.workspaces
+          : [];
+      const project = mappedProj || (wsList.length ? extractProjectBasenameFromWorkspace(wsList[0]) : '');
+      const rawType = entry.trajectoryType;
+      const tType = typeof rawType === 'string' ? rawType : '';
+      const parentId = String(
+        tMeta.parentConversationId ||
+          (tMeta.sourceMetadata?.hideFromConversationList && tMeta.sourceMetadata?.payload?.case === 'tool'
+            ? tMeta.sourceMetadata.payload.value?.conversationId || ''
+            : '')
+      )
+        .trim()
+        .toLowerCase();
+      const archived = Boolean(entry.annotations?.archived);
+      const pinned = Boolean(entry.annotations?.pinned);
+      const killed = Boolean(entry.killed);
+      const isPrimary =
+        !archived &&
+        !parentId &&
+        !sideQuestionCids.has(key) &&
+        !tMeta.isBattleModeFork &&
+        !tMeta.subagentSpec &&
+        !tMeta.sourceMetadata?.hideFromConversationList &&
+        tType !== 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION' &&
+        tType !== 'CORTEX_TRAJECTORY_TYPE_COMMIT_MESSAGE_GENERATION';
+      const waiting = !killed && Array.isArray(entry.waitingSteps) && entry.waitingSteps.length > 0;
+      const rawStatus = entry.status;
+      const isRunningStatus =
+        rawStatus === 2 ||
+        rawStatus === 3 ||
+        rawStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
+        rawStatus === 'CASCADE_RUN_STATUS_BUSY';
+      const running =
+        !killed &&
+        (isRunningStatus || Boolean(entry.notFullyIdle) || Boolean(entry.hasRunningSubagents));
+      const lastModifiedMs = parseTrajectoryTimestampMs(entry.lastModifiedTime);
+      const serverUserInputMs =
+        parseTrajectoryTimestampMs(entry.lastUserInputTime) ||
+        parseTrajectoryTimestampMs(entry.createdTime) ||
+        parseTrajectoryTimestampMs(tMeta.createdAt) ||
+        0;
+      let lastUserViewMs = parseTrajectoryTimestampMs(entry.annotations?.lastUserViewTime);
+      let markedAsUnread = Boolean(entry.annotations?.markedAsUnread);
+      const localViewedAt = state.localViewedAtById[key] || 0;
+      if (localViewedAt) {
+        if (localViewedAt > lastUserViewMs) lastUserViewMs = localViewedAt;
+        if (key === activeCidLower && lastModifiedMs <= localViewedAt) {
+          markedAsUnread = false;
+        }
+      }
+      const prev = state.trajMetaById[key] || {};
+      const localInputAt = state.localUserInputAtById[key] || 0;
+      if (localInputAt && serverUserInputMs >= localInputAt) {
+        delete state.localUserInputAtById[key];
+      }
+      const lastUserInputMs =
+        localInputAt && Date.now() - localInputAt < 300_000
+          ? Math.max(serverUserInputMs, localInputAt)
+          : serverUserInputMs;
+      nextById[key] = {
+        cascadeId: cid,
+        title: title || prev.title || '',
+        project: project || prev.project || '',
+        archived,
+        pinned,
+        killed,
+        isPrimary,
+        parentId,
+        waiting,
+        running,
+        bgTaskRunning: !killed && Boolean(nonDaemonTaskCids?.has?.(key)),
+        subagentWaiting: false,
+        subagentRunning: false,
+        markedAsUnread,
+        lastModifiedMs,
+        lastUserInputMs,
+        lastUserViewMs,
+      };
+    }
+
+    // Bubble subagent waiting/running/non-daemon background task state up to root parent conversation
+    for (const item of Object.values(nextById)) {
+      if (!item.parentId || item.killed || (!item.waiting && !item.running && !item.bgTaskRunning)) continue;
+      let curParentId = item.parentId;
+      const visited = new Set();
+      while (curParentId && !visited.has(curParentId)) {
+        visited.add(curParentId);
+        const parent = nextById[curParentId];
+        if (!parent) break;
+        if (item.waiting) parent.subagentWaiting = true;
+        if (item.running || item.bgTaskRunning) parent.subagentRunning = true;
+        curParentId = parent.parentId;
+      }
+    }
+
+    state.trajMetaById = nextById;
+    state.nonDaemonBgTaskCids = nonDaemonTaskCids || state.nonDaemonBgTaskCids;
+    const nowMeta = Date.now();
+    for (const [key, opt] of state.optimisticRunningById.entries()) {
+      const meta = nextById[key];
+      if (meta) {
+        if (
+          meta.running ||
+          meta.waiting ||
+          meta.subagentRunning ||
+          meta.subagentWaiting ||
+          meta.bgTaskRunning
+        ) {
+          opt.sawBackendRunning = true;
+        } else if (opt.sawBackendRunning || nowMeta >= opt.until) {
+          state.optimisticRunningById.delete(key);
+        }
+      } else if (nowMeta >= opt.until) {
+        state.optimisticRunningById.delete(key);
+      }
+    }
+    scheduleOptimisticExpiry();
+    syncGroupedConversationMetadata();
+    renderSidebarGroupsPanel();
+    const watchedCidLower = extractCascadeId().toLowerCase();
+    if (
+      watchedCidLower &&
+      (state.liveTurnTimer !== null ||
+        state.liveTurnMainIdleSince > 0 ||
+        hasActiveConversationAsyncWork(watchedCidLower))
+    ) {
+      scheduleRender({ turns: true });
+    }
+  }
+
+  function syncTrajectoryMetadataFromRedux(nonDaemonTaskCids = state.nonDaemonBgTaskCids) {
+    const store = findNativeReduxStore();
+    if (!store) return false;
+    const st = store.getState?.() || {};
+    const ts = st.trajectorySummaries;
+    const localSums = ts?.summaries && typeof ts.summaries === 'object' ? ts.summaries : null;
+    const extSums = ts?.externalSummaries && typeof ts.externalSummaries === 'object' ? ts.externalSummaries : null;
+    const localKeys = localSums ? Object.keys(localSums) : [];
+    const extKeys = extSums ? Object.keys(extSums) : [];
+    if (!ts?.hasLoadedInitialSummaries && localKeys.length === 0 && extKeys.length === 0) {
+      return false;
+    }
+    const merged = extKeys.length > 0 ? { ...(extSums || {}), ...(localSums || {}) } : localSums || {};
+    const projectNameById = new Map();
+    const projs = st.sidebarProjects?.projects;
+    if (Array.isArray(projs)) {
+      for (let i = 0; i < projs.length; i++) {
+        const p = projs[i];
+        const pid = String(p?.id || '').trim();
+        const pname = String(p?.name || '').trim();
+        if (pid && pname && pid !== 'outside-of-project') {
+          projectNameById.set(pid, pname);
+        }
+      }
+    }
+    state.hasReduxTrajSource = true;
+    applyTrajectorySummaryMap(merged, projectNameById, nonDaemonTaskCids);
+    return true;
+  }
+
   async function refreshTrajectoryMetadata(force = false, minIntervalMs = 60_000) {
+    // Immediate zero-RPC sync from Antigravity's native Redux trajectorySummaries store when available
+    const syncedFromRedux = syncTrajectoryMetadataFromRedux();
     if (!force && Date.now() - state.trajFetchedAt < minIntervalMs) return;
     state.trajFetchedAt = Date.now();
     try {
@@ -11336,20 +14827,22 @@
         ...(csrf ? { 'x-codeium-csrf-token': csrf } : {}),
       };
       const [res, bgRes] = await Promise.all([
-        fetch('/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({}),
-        }),
+        syncedFromRedux
+          ? Promise.resolve(null)
+          : fetch('/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({}),
+            }).catch(() => null),
         fetch('/exa.language_server_pb.LanguageServerService/ListBackgroundTasks', {
           method: 'POST',
           headers,
           body: JSON.stringify({}),
         }).catch(() => null),
       ]);
-      if (!res.ok || !isInstanceAlive()) return;
+      if (!isInstanceAlive()) return;
       const [json, bgJson] = await Promise.all([
-        res.json().catch(() => null),
+        res && res.ok ? res.json().catch(() => null) : Promise.resolve(null),
         bgRes && bgRes.ok ? bgRes.json().catch(() => null) : Promise.resolve(null),
       ]);
       if (!isInstanceAlive()) return;
@@ -11362,142 +14855,12 @@
         if (entryTask.task.isDaemon === true) continue;
         nonDaemonTaskCids.add(taskCid);
       }
-      const map = json?.trajectorySummaries || {};
-      const activeCidLower = extractCascadeId().toLowerCase();
-      const nextById = Object.create(null);
-      for (const [cid, entry] of Object.entries(map)) {
-        if (!/^[0-9a-f-]{36}$/i.test(cid) || !entry || typeof entry !== 'object') continue;
-        const key = cid.toLowerCase();
-        if (state.hiddenKeepAliveCids.has(key)) continue;
-        const serverTitle = String(entry.annotations?.title || entry.summary || '')
-          .replace(/\s+/g, ' ')
-          .trim();
-        const localRename = state.localRenamedTitleById[key] || null;
-        if (localRename && entry.annotations?.title === localRename.title) {
-          delete state.localRenamedTitleById[key];
-        }
-        const title =
-          localRename && Date.now() - localRename.at < 30_000 ? localRename.title : serverTitle;
-        const wsList = Array.isArray(entry.workspaces) ? entry.workspaces : [];
-        const project = wsList.length ? extractProjectBasenameFromWorkspace(wsList[0]) : '';
-        const tMeta = entry.trajectoryMetadata || {};
-        const tType = String(entry.trajectoryType || '');
-        const parentId = String(
-          tMeta.parentConversationId ||
-            (tMeta.sourceMetadata?.hideFromConversationList && tMeta.sourceMetadata?.payload?.case === 'tool'
-              ? tMeta.sourceMetadata.payload.value?.conversationId || ''
-              : '')
-        )
-          .trim()
-          .toLowerCase();
-        const archived = Boolean(entry.annotations?.archived);
-        const pinned = Boolean(entry.annotations?.pinned);
-        const killed = Boolean(entry.killed);
-        const isPrimary =
-          !archived &&
-          !parentId &&
-          !tMeta.isBattleModeFork &&
-          !tMeta.subagentSpec &&
-          !tMeta.sourceMetadata?.hideFromConversationList &&
-          tType !== 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION' &&
-          tType !== 'CORTEX_TRAJECTORY_TYPE_COMMIT_MESSAGE_GENERATION';
-        const waiting = !killed && Array.isArray(entry.waitingSteps) && entry.waitingSteps.length > 0;
-        const running =
-          !killed &&
-          (entry.status === 'CASCADE_RUN_STATUS_RUNNING' ||
-            entry.status === 'CASCADE_RUN_STATUS_BUSY' ||
-            Boolean(entry.notFullyIdle) ||
-            Boolean(entry.hasRunningSubagents));
-        const lastModifiedMs = Date.parse(entry.lastModifiedTime || '') || 0;
-        const serverUserInputMs =
-          Date.parse(entry.lastUserInputTime || '') ||
-          Date.parse(entry.createdTime || '') ||
-          0;
-        let lastUserViewMs = Date.parse(entry.annotations?.lastUserViewTime || '') || 0;
-        let markedAsUnread = Boolean(entry.annotations?.markedAsUnread);
-        const localViewedAt = state.localViewedAtById[key] || 0;
-        if (localViewedAt) {
-          if (localViewedAt > lastUserViewMs) lastUserViewMs = localViewedAt;
-          if (key === activeCidLower && lastModifiedMs <= localViewedAt) {
-            markedAsUnread = false;
-          }
-        }
-        const prev = state.trajMetaById[key] || {};
-        const localInputAt = state.localUserInputAtById[key] || 0;
-        if (localInputAt && serverUserInputMs >= localInputAt) {
-          delete state.localUserInputAtById[key];
-        }
-        const lastUserInputMs =
-          localInputAt && Date.now() - localInputAt < 300_000
-            ? Math.max(serverUserInputMs, localInputAt)
-            : serverUserInputMs;
-        nextById[key] = {
-          cascadeId: cid,
-          title: title || prev.title || '',
-          project: project || prev.project || '',
-          archived,
-          pinned,
-          killed,
-          isPrimary,
-          parentId,
-          waiting,
-          running,
-          bgTaskRunning: !killed && nonDaemonTaskCids.has(key),
-          subagentWaiting: false,
-          subagentRunning: false,
-          markedAsUnread,
-          lastModifiedMs,
-          lastUserInputMs,
-          lastUserViewMs,
-        };
+      if (syncTrajectoryMetadataFromRedux(nonDaemonTaskCids)) {
+        return;
       }
-      // Bubble subagent waiting/running/non-daemon background task state up to root parent conversation
-      for (const item of Object.values(nextById)) {
-        if (!item.parentId || item.killed || (!item.waiting && !item.running && !item.bgTaskRunning)) continue;
-        let curParentId = item.parentId;
-        const visited = new Set();
-        while (curParentId && !visited.has(curParentId)) {
-          visited.add(curParentId);
-          const parent = nextById[curParentId];
-          if (!parent) break;
-          if (item.waiting) parent.subagentWaiting = true;
-          if (item.running || item.bgTaskRunning) parent.subagentRunning = true;
-          curParentId = parent.parentId;
-        }
-      }
-      state.trajMetaById = nextById;
-      state.nonDaemonBgTaskCids = nonDaemonTaskCids;
-      const nowMeta = Date.now();
-      for (const [key, opt] of state.optimisticRunningById.entries()) {
-        const meta = nextById[key];
-        if (meta) {
-          if (
-            meta.running ||
-            meta.waiting ||
-            meta.subagentRunning ||
-            meta.subagentWaiting ||
-            meta.bgTaskRunning
-          ) {
-            opt.sawBackendRunning = true;
-          } else if (opt.sawBackendRunning || nowMeta >= opt.until) {
-            state.optimisticRunningById.delete(key);
-          }
-        } else if (nowMeta >= opt.until) {
-          state.optimisticRunningById.delete(key);
-        }
-      }
-      scheduleOptimisticExpiry();
-      syncGroupedConversationMetadata();
-      renderSidebarGroupsPanel();
-      const watchedCidLower = extractCascadeId().toLowerCase();
-      if (
-        watchedCidLower &&
-        (state.liveTurnTimer !== null ||
-          state.liveTurnMainIdleSince > 0 ||
-          hasActiveConversationAsyncWork(watchedCidLower))
-      ) {
-        scheduleRender({ turns: true });
-      }
+      if (!json?.trajectorySummaries) return;
+      state.hasReduxTrajSource = false;
+      applyTrajectorySummaryMap(json.trajectorySummaries, null, nonDaemonTaskCids);
     } catch {}
   }
 
@@ -12353,6 +15716,308 @@
       syncCollapsedGroupCountSwitchesInPlace();
       syncFileOpenDefaultControlsInPlace();
       syncQuotaColorThemeControlsInPlace();
+    }
+  }
+
+  const MAX_INLINE_EMPTY_CONVS = 15;
+  const MAX_INLINE_SEARCH_CONVS = 10;
+
+  function getMentionOptionConvId(opt) {
+    return String(opt?.item?.scopeItem?.value?.id || opt?.key || '').trim().toLowerCase();
+  }
+
+  function findConversationCategoryFromProvider(instantState) {
+    const cats = instantState?.visibleCategories;
+    if (!Array.isArray(cats)) return null;
+    for (let i = 0; i < cats.length; i++) {
+      const cat = cats[i];
+      if (cat && (cat.trigger === 'conversation' || cat.item?.scopeItem?.case === 'conversation')) {
+        return cat;
+      }
+    }
+    return null;
+  }
+
+  function filterLocalConversationOptions(list, query, limit) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const rawQuery = String(query || '').trim();
+    const qLower = rawQuery.toLowerCase();
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item) continue;
+      item.sectionHeader = undefined;
+      if (!qLower) {
+        item.queryMatches = undefined;
+        out.push(item);
+        if (out.length >= limit) break;
+        continue;
+      }
+      const info = typeof item.getRenderInfo === 'function' ? item.getRenderInfo() : null;
+      const label = String(info?.label || '');
+      const desc = String(info?.description?.text || '');
+      const labelIdx = label.toLowerCase().indexOf(qLower);
+      const descIdx = labelIdx === -1 ? desc.toLowerCase().indexOf(qLower) : -1;
+      if (labelIdx !== -1 || descIdx !== -1) {
+        item.queryMatches = {
+          label: labelIdx !== -1 ? [{ start: labelIdx, end: labelIdx + qLower.length }] : undefined,
+          description: descIdx !== -1 ? [{ start: descIdx, end: descIdx + qLower.length }] : undefined,
+        };
+        out.push(item);
+        if (out.length >= limit) break;
+      } else {
+        item.queryMatches = undefined;
+      }
+    }
+    return out;
+  }
+
+  function mergeConversationOptionLists(primaryList, fallbackList, limit) {
+    const out = [];
+    const seen = new Set();
+    const pushList = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (!item) continue;
+        const id = getMentionOptionConvId(item);
+        if (id && (seen.has(id) || state.hiddenKeepAliveCids.has(id))) continue;
+        if (id) seen.add(id);
+        item.sectionHeader = undefined;
+        out.push(item);
+        if (out.length >= limit) return;
+      }
+    };
+    pushList(primaryList);
+    if (out.length < limit) pushList(fallbackList);
+    return out;
+  }
+
+  function mergeConvAndOrigMentionOptions(convItems, origItems) {
+    const cleanConv = Array.isArray(convItems) ? convItems.filter(Boolean) : [];
+    const cleanOrig = Array.isArray(origItems) ? origItems.filter(Boolean) : [];
+    for (let i = 0; i < cleanConv.length; i++) {
+      cleanConv[i].sectionHeader = i === 0 ? 'Conversations' : undefined;
+    }
+    if (cleanConv.length > 0 && cleanOrig.length > 0 && cleanOrig[0].isCategoryOption && !cleanOrig[0].sectionHeader) {
+      cleanOrig[0].sectionHeader = 'Browse';
+    }
+    return [...cleanConv, ...cleanOrig];
+  }
+
+  function patchMentionProviderInstance(provider) {
+    if (!provider || state.patchedMentionProviders.has(provider)) return;
+    if (typeof provider.getInstantState !== 'function' || typeof provider.getOptions !== 'function') {
+      return;
+    }
+    state.patchedMentionProviders.add(provider);
+
+    const origGetInstantState = provider.getInstantState.bind(provider);
+    const origGetOptions = provider.getOptions.bind(provider);
+    const emitter = provider.emitter;
+    const origFire = emitter && typeof emitter.fire === 'function' ? emitter.fire.bind(emitter) : null;
+
+    let cachedConvOptions = [];
+    let cacheRefreshPromise = null;
+    let activeSearch = null;
+
+    const getConvCategory = () => {
+      try {
+        return findConversationCategoryFromProvider(origGetInstantState(''));
+      } catch {
+        return null;
+      }
+    };
+
+    const refreshConvCache = () => {
+      const convCat = getConvCategory();
+      if (!convCat || typeof convCat.fetchOptions !== 'function') {
+        return Promise.resolve(cachedConvOptions);
+      }
+      if (cacheRefreshPromise) return cacheRefreshPromise;
+      cacheRefreshPromise = Promise.resolve(convCat.fetchOptions())
+        .then((opts) => {
+          if (Array.isArray(opts)) {
+            cachedConvOptions = opts;
+          }
+          return cachedConvOptions;
+        })
+        .catch(() => cachedConvOptions)
+        .finally(() => {
+          cacheRefreshPromise = null;
+        });
+      return cacheRefreshPromise;
+    };
+
+    // Pre-warm synchronous conversation list before the user even types "@"
+    void refreshConvCache();
+
+    provider.getInstantState = function (query) {
+      const qStr = String(query ?? '');
+      const base = origGetInstantState(qStr);
+      if (!base || base.triggeredCategory !== null) {
+        return base;
+      }
+      const limit = qStr.length === 0 ? MAX_INLINE_EMPTY_CONVS : MAX_INLINE_SEARCH_CONVS;
+      const convMatches = filterLocalConversationOptions(cachedConvOptions, qStr, limit);
+      if (convMatches.length === 0) {
+        if (cachedConvOptions.length === 0) void refreshConvCache();
+        return base;
+      }
+      const origCats = Array.isArray(base.visibleCategories) ? base.visibleCategories : [];
+      const mergedCats = mergeConvAndOrigMentionOptions(convMatches, origCats);
+      return {
+        ...base,
+        visibleCategories: mergedCats,
+      };
+    };
+
+    if (origFire) {
+      emitter.fire = function (ev) {
+        if (
+          activeSearch &&
+          ev &&
+          ev.requestId === activeSearch.requestId &&
+          !ev.__aqMerged
+        ) {
+          if (ev.replace) {
+            activeSearch.origResults = Array.isArray(ev.additionalResults) ? [...ev.additionalResults] : [];
+          } else if (Array.isArray(ev.additionalResults) && ev.additionalResults.length > 0) {
+            const seen = new Set(activeSearch.origResults.map((x) => x?.key).filter(Boolean));
+            for (let i = 0; i < ev.additionalResults.length; i++) {
+              const item = ev.additionalResults[i];
+              if (!item) continue;
+              if (item.key && seen.has(item.key)) continue;
+              if (item.key) seen.add(item.key);
+              activeSearch.origResults.push(item);
+            }
+          }
+          if (ev.settled !== false) {
+            activeSearch.origSettled = true;
+          }
+          const combined = mergeConvAndOrigMentionOptions(activeSearch.convResults, activeSearch.origResults);
+          return origFire({
+            ...ev,
+            additionalResults: combined,
+            replace: true,
+            settled: ev.settled === false ? false : activeSearch.convSettled,
+            __aqMerged: true,
+          });
+        }
+        return origFire(ev);
+      };
+    }
+
+    provider.getOptions = async function (req) {
+      const qStr = String(req?.query ?? '');
+      const requestId = req?.requestId;
+      let triggeredCategory = null;
+      try {
+        triggeredCategory = origGetInstantState(qStr)?.triggeredCategory ?? null;
+      } catch {}
+      if (triggeredCategory !== null) {
+        activeSearch = null;
+        return origGetOptions(req);
+      }
+
+      const convCat = getConvCategory();
+      if (!convCat) {
+        activeSearch = null;
+        return origGetOptions(req);
+      }
+
+      if (qStr.length === 0) {
+        activeSearch = null;
+        const [origList, freshConvs] = await Promise.all([
+          origGetOptions(req),
+          refreshConvCache(),
+        ]);
+        const topConvs = filterLocalConversationOptions(freshConvs, '', MAX_INLINE_EMPTY_CONVS);
+        return mergeConvAndOrigMentionOptions(topConvs, origList);
+      }
+
+      const localMatches = filterLocalConversationOptions(cachedConvOptions, qStr, MAX_INLINE_SEARCH_CONVS);
+      const searchState = {
+        requestId,
+        query: qStr,
+        convResults: localMatches,
+        origResults: [],
+        convSettled: false,
+        origSettled: false,
+      };
+      activeSearch = searchState;
+
+      const convQueryPromise =
+        typeof convCat.query === 'function'
+          ? Promise.resolve(convCat.query(`conversation:${qStr}`))
+              .then((res) => (Array.isArray(res) ? res : []))
+              .catch(() => [])
+          : Promise.resolve([]);
+
+      void convQueryPromise.then((backendConvs) => {
+        if (activeSearch !== searchState || state.disposed) return;
+        searchState.convSettled = true;
+        const refreshedLocal = filterLocalConversationOptions(cachedConvOptions, qStr, MAX_INLINE_SEARCH_CONVS);
+        searchState.convResults = mergeConversationOptionLists(
+          backendConvs,
+          refreshedLocal,
+          MAX_INLINE_SEARCH_CONVS
+        );
+        if (origFire) {
+          origFire({
+            requestId,
+            additionalResults: mergeConvAndOrigMentionOptions(
+              searchState.convResults,
+              searchState.origResults
+            ),
+            replace: true,
+            settled: searchState.origSettled,
+            __aqMerged: true,
+          });
+        }
+      });
+
+      const origList = await origGetOptions(req);
+      if (activeSearch === searchState) {
+        searchState.origResults = Array.isArray(origList) ? [...origList] : [];
+      }
+      return mergeConvAndOrigMentionOptions(searchState.convResults, origList);
+    };
+
+    state.mentionProviderRestores.push(() => {
+      try {
+        provider.getInstantState = origGetInstantState;
+        provider.getOptions = origGetOptions;
+        if (emitter && origFire) {
+          emitter.fire = origFire;
+        }
+        state.patchedMentionProviders.delete(provider);
+      } catch {}
+    });
+  }
+
+  function ensureMentionProvidersPatched() {
+    if (state.disposed) return;
+    const editors = document.querySelectorAll('[data-lexical-editor="true"]');
+    for (let i = 0; i < editors.length; i++) {
+      const editorEl = editors[i];
+      const fKey = Object.keys(editorEl).find((k) => k.startsWith('__reactFiber'));
+      let f = fKey ? editorEl[fKey] : null;
+      for (let depth = 0; depth < 25 && f; depth++) {
+        let sib = f.child;
+        while (sib) {
+          const prov = sib.memoizedProps?.provider;
+          if (
+            prov &&
+            typeof prov.getInstantState === 'function' &&
+            typeof prov.getOptions === 'function'
+          ) {
+            patchMentionProviderInstance(prov);
+          }
+          sib = sib.sibling;
+        }
+        f = f.return;
+      }
     }
   }
 
@@ -13327,7 +16992,7 @@
     for (let i = 0; i < rawItems.length; i++) {
       const it = rawItems[i];
       const key = String(it.cascadeId || '').toLowerCase();
-      if (!key) continue;
+      if (!key || state.hiddenKeepAliveCids.has(key)) continue;
       freshByCid.set(key, it);
       const prev = state.smartStableMap.get(key);
       if (prev) {
@@ -13355,7 +17020,7 @@
     for (const [key, entry] of state.smartStableMap.entries()) {
       if (freshByCid.has(key)) continue;
       const meta = state.trajMetaById[key] || null;
-      if (meta?.archived) {
+      if (meta?.archived || state.hiddenKeepAliveCids.has(key)) {
         state.smartStableMap.delete(key);
         continue;
       }
@@ -13783,6 +17448,186 @@
     }
   }
 
+  function createSlimScrollController(eventRoot, { getThumbHost, resolveMeta, ignoreSelector }) {
+    if (!eventRoot?.isConnected) return null;
+    const entries = new Map();
+
+    const flashThumb = (el, axis = 'y') => {
+      const thumbHost = getThumbHost?.();
+      if (!thumbHost?.isConnected || !el?.isConnected) return;
+      const meta = resolveMeta(el);
+      if (!meta) return;
+      const isHoriz = axis === 'x';
+      const maxScroll = isHoriz ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
+      const clientDim = isHoriz ? el.clientWidth : el.clientHeight;
+      const scrollDim = isHoriz ? el.scrollWidth : el.scrollHeight;
+      if (maxScroll <= 1 || clientDim <= 0) return;
+
+      const entryKey = `${meta.key}:${axis}`;
+      let entry = entries.get(entryKey);
+      if (!entry) {
+        const thumbEl = document.createElement('div');
+        thumbEl.className = `aq-slim-scrollbar-thumb${isHoriz ? ' is-horiz' : ''}`;
+        thumbEl.dataset.aqOwner = INSTANCE_TOKEN;
+        thumbEl.setAttribute('data-aq-slim-thumb', entryKey);
+        thumbEl.setAttribute('aria-hidden', 'true');
+        thumbHost.appendChild(thumbEl);
+        entry = { thumbEl, hideTimer: 0 };
+        entries.set(entryKey, entry);
+      } else if (entry.thumbEl.parentElement !== thumbHost) {
+        thumbHost.appendChild(entry.thumbEl);
+      }
+
+      const hostRect = thumbHost.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+
+      if (isHoriz) {
+        const fullTrackW = Math.max(24, clientDim - 6);
+        const thumbW = Math.max(20, Math.round((clientDim / scrollDim) * fullTrackW));
+        const rawLeft = elRect.left + 3 + (el.scrollLeft / maxScroll) * Math.max(0, fullTrackW - thumbW);
+        const topPx = Math.round(elRect.bottom - hostRect.top - (meta.insetBottom ?? 2) - 3);
+        entry.thumbEl.style.left = `${Math.round(rawLeft - hostRect.left)}px`;
+        entry.thumbEl.style.width = `${Math.round(thumbW)}px`;
+        entry.thumbEl.style.height = '';
+        entry.thumbEl.style.transform = `translateY(${topPx}px)`;
+      } else {
+        let clipTop = elRect.top + 3;
+        let clipBottom = elRect.bottom - 3;
+        if (meta.clipSelector) {
+          const clipEl = eventRoot.querySelector(meta.clipSelector) || document.querySelector(meta.clipSelector);
+          if (clipEl?.isConnected) {
+            const cRect = clipEl.getBoundingClientRect();
+            clipTop = Math.max(clipTop, cRect.top + 2);
+            clipBottom = Math.min(clipBottom, cRect.bottom - 2);
+          }
+        }
+        const visibleH = clipBottom - clipTop;
+        if (visibleH < 24) {
+          entry.thumbEl.classList.remove('is-visible');
+          return;
+        }
+        const fullTrackH = Math.max(24, clientDim - 6);
+        const thumbH = Math.max(20, Math.round((clientDim / scrollDim) * fullTrackH));
+        const rawTop = elRect.top + 3 + (el.scrollTop / maxScroll) * Math.max(0, fullTrackH - thumbH);
+        const clampedTop = Math.max(clipTop, Math.min(clipBottom - thumbH, rawTop));
+        const finalH = Math.max(12, Math.min(thumbH, clipBottom - clampedTop));
+        const leftPx = Math.round(elRect.right - hostRect.left - (meta.insetRight ?? 4));
+        entry.thumbEl.style.left = `${leftPx}px`;
+        entry.thumbEl.style.width = '';
+        entry.thumbEl.style.height = `${Math.round(finalH)}px`;
+        entry.thumbEl.style.transform = `translateY(${Math.round(clampedTop - hostRect.top)}px)`;
+      }
+
+      entry.thumbEl.classList.add('is-visible');
+      if (entry.hideTimer) clearTimeout(entry.hideTimer);
+      entry.hideTimer = setTimeout(() => {
+        entry.hideTimer = 0;
+        entry.thumbEl?.classList?.remove('is-visible');
+      }, 650);
+    };
+
+    const onWheel = (ev) => {
+      if (!isInstanceAlive() || !eventRoot.isConnected) return;
+      if (ev.ctrlKey || ev.metaKey) return;
+      const t = ev.target;
+      if (ignoreSelector && t?.closest?.(ignoreSelector)) return;
+
+      const scaleY = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? eventRoot.clientHeight || 400 : 1;
+      const scaleX = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? eventRoot.clientWidth || 400 : 1;
+      let remY = (ev.deltaY || 0) * scaleY;
+      let remX = (ev.deltaX || 0) * scaleX;
+      if (!remY && !remX) return;
+
+      const chain = [];
+      let cur = t?.nodeType === 1 ? t : t?.parentElement;
+      while (cur && cur !== eventRoot.parentElement) {
+        const meta = resolveMeta(cur);
+        if (meta) chain.push({ el: cur, meta });
+        cur = cur.parentElement;
+      }
+      if (chain.length === 0) return;
+
+      let anyHandled = false;
+      state.suppressSlimScrollUntil = performance.now() + 60;
+      const scrollAxis = (el, axis, delta) => {
+        const isX = axis === 'x';
+        const clientDim = isX ? el.clientWidth : el.clientHeight;
+        const scrollDim = isX ? el.scrollWidth : el.scrollHeight;
+        if (clientDim <= 0 || scrollDim <= clientDim + 1) return { active: false, consumed: 0 };
+        const prop = isX ? 'scrollLeft' : 'scrollTop';
+        const prev = el[prop];
+        const next = Math.max(0, Math.min(scrollDim - clientDim, prev + delta));
+        const consumed = next - prev;
+        if (Math.abs(consumed) > 0.05) {
+          el[prop] = next;
+          flashThumb(el, axis);
+        }
+        return { active: true, consumed };
+      };
+
+      if (Math.abs(remY) >= 0.5) {
+        for (const { el, meta } of chain) {
+          const axis = meta.allowY ? 'y' : meta.wheelYToX && meta.allowX && !remX ? 'x' : null;
+          if (!axis) continue;
+          const r = scrollAxis(el, axis, remY);
+          if (!r.active) continue;
+          anyHandled = true;
+          remY -= r.consumed;
+          if (Math.abs(remY) < 0.5) break;
+        }
+      }
+
+      if (Math.abs(remX) >= 0.5) {
+        for (const { el, meta } of chain) {
+          if (!meta.allowX) continue;
+          const r = scrollAxis(el, 'x', remX);
+          if (!r.active) continue;
+          anyHandled = true;
+          remX -= r.consumed;
+          if (Math.abs(remX) < 0.5) break;
+        }
+      }
+
+      if (anyHandled) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    };
+
+    const onScroll = (ev) => {
+      if (performance.now() < state.suppressSlimScrollUntil || !isInstanceAlive()) return;
+      const el = ev.target;
+      const meta = resolveMeta(el);
+      if (!meta) return;
+      if (meta.allowY && el.scrollHeight > el.clientHeight + 1) flashThumb(el, 'y');
+      if (meta.allowX && el.scrollWidth > el.clientWidth + 1) flashThumb(el, 'x');
+    };
+
+    eventRoot.addEventListener('wheel', onWheel, { passive: false });
+    eventRoot.addEventListener('scroll', onScroll, true);
+
+    return {
+      root: eventRoot,
+      cleanup: () => {
+        try {
+          eventRoot.removeEventListener('wheel', onWheel);
+          eventRoot.removeEventListener('scroll', onScroll, true);
+        } catch {}
+        for (const entry of entries.values()) {
+          if (entry.hideTimer) clearTimeout(entry.hideTimer);
+          entry.thumbEl?.remove();
+        }
+        entries.clear();
+      },
+    };
+  }
+
+  function mountSlimScroll(stateKey, root, opts) {
+    if (!root?.isConnected || state[stateKey]?.root === root) return;
+    cleanupSlimScroll(stateKey);
+    state[stateKey] = createSlimScrollController(root, opts);
+  }
+
   function renderSidebarGroupsPanel(force = false) {
     if (!isInstanceAlive()) return;
     const panel = document.getElementById('aq-conv-groups');
@@ -13823,6 +17668,7 @@
       return;
     }
 
+    const prevPanelScrollTop = panel.scrollTop || 0;
     const prevScrollTop = panel.querySelector('.aq-grp-body')?.scrollTop || 0;
 
     const smartExpanded = !state.smartActiveCollapsed;
@@ -13973,7 +17819,7 @@
       '<div class="aq-grp-resizer" data-aq-grp-resizer="1" title="上下拖动设置分组最大高度，双击恢复默认"><span class="aq-grp-resizer-badge" data-aq-grp-resizer-badge="1"></span></div>';
     const recentSectionHtml = `
       <div class="aq-grp-recent-sec" data-aq-recent-sec="1">
-        <div class="aq-grp-hdr is-smart" data-aq-recent-hdr="1" title="最近会话（按最后发消息时间排序，最多 10 条，点击可收起/展开）">
+        <div class="aq-grp-hdr is-smart" data-aq-recent-hdr="1" title="最近会话（按最后发消息时间排序，最多 20 条，点击可收起/展开）">
           <span class="aq-grp-name">最近会话</span>
           <span class="aq-grp-fold-hint" data-aq-recent-fold-hint="1"></span>
         </div>
@@ -14007,9 +17853,15 @@
 
     patchSidebarGroupsDynamicState(panel, activeCid, convStatuses, stableActiveItems, recentItems);
 
-    if (prevScrollTop > 0) {
-      const nextBody = panel.querySelector('.aq-grp-body');
-      if (nextBody) nextBody.scrollTop = prevScrollTop;
+    if (prevScrollTop > 0 || prevPanelScrollTop > 0) {
+      state.suppressSlimScrollUntil = performance.now() + 60;
+      if (prevScrollTop > 0) {
+        const nextBody = panel.querySelector('.aq-grp-body');
+        if (nextBody) nextBody.scrollTop = prevScrollTop;
+      }
+      if (prevPanelScrollTop > 0) {
+        panel.scrollTop = prevPanelScrollTop;
+      }
     }
 
     if (state.convDrag?.started) {
@@ -14708,8 +18560,18 @@
   function syncSidebarTabState(sidebar) {
     if (!sidebar) return;
     const activeTab = state.sidebarTab === 'projects' ? 'projects' : 'groups';
-    if (sidebar.getAttribute('data-aq-tab') !== activeTab) {
+    const prevTab = sidebar.getAttribute('data-aq-tab');
+    if (prevTab !== activeTab) {
       sidebar.setAttribute('data-aq-tab', activeTab);
+      if (activeTab === 'projects') {
+        requestAnimationFrame(() => {
+          if (state.disposed) return;
+          try {
+            window.dispatchEvent(new Event('resize'));
+          } catch {}
+          syncProjectSplitCards(findSidebarRoot());
+        });
+      }
     }
     const tabBar = document.getElementById('aq-sidebar-tabs');
     if (tabBar) {
@@ -14883,6 +18745,24 @@
       state.groupRenderKey = '';
     }
     syncSidebarTabState(sidebar);
+    mountSlimScroll('slimScrollState', sidebar, {
+      getThumbHost: () => sidebar,
+      ignoreSelector: 'textarea, input, [data-aq-scroll-native], #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu',
+      resolveMeta: (el) => {
+        if (!el) return null;
+        if (el.id === 'aq-conv-groups') return { key: 'panel', allowY: true, insetRight: 4 };
+        if (el.getAttribute?.('data-testid') === 'conversation-list-sidebar') {
+          return { key: 'projects', allowY: true, insetRight: 4 };
+        }
+        if (el.classList?.contains('aq-grp-body')) {
+          return { key: 'body', allowY: true, clipSelector: '#aq-conv-groups', insetRight: 0 };
+        }
+        if (el.classList?.contains('aq-smart-list') && el.closest?.('#aq-conv-groups')) {
+          return { key: 'smart', allowY: true, clipSelector: '#aq-conv-groups', insetRight: 0 };
+        }
+        return null;
+      },
+    });
     state.latestSidebarDomInfo = null;
     renderSidebarGroupsPanel(false);
     syncGroupedConversationMetadata(state.latestSidebarDomInfo);
@@ -15913,6 +19793,7 @@
     if (runMenus) {
       syncNativeConversationMenus();
       syncNativeSettingsModal();
+      ensureMentionProvidersPatched();
       syncTitlebarDetachButton();
     }
     if (runI18n) {
@@ -16075,6 +19956,43 @@
     return extractCascadeId();
   };
 
+  window.__aqRenderQuotaSummary = function (payload) {
+    try {
+      state.quotaSummary = payload && typeof payload === 'object' ? payload : null;
+      const tt = document.getElementById('aq-quota-tooltip');
+      if (tt) tt.__aqLastHtml = '';
+      refreshQuotaTooltipIfVisible();
+    } catch {}
+  };
+
+  window.__aqRenderUsageStats = function (payload) {
+    try {
+      const us = state.usageStats;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'history') {
+        if (payload.requestId && us.historyRequestId && payload.requestId !== us.historyRequestId) return;
+        us.historyLoading = false;
+        if (payload.ok) {
+          us.historyData = payload.data || null;
+          us.historyError = '';
+        } else {
+          us.historyError = String(payload.error || '加载账户历史失败');
+        }
+        renderUsageStatsModal();
+      } else if (payload.type === 'usage') {
+        if (payload.requestId && us.usageRequestId && payload.requestId !== us.usageRequestId) return;
+        us.usageLoading = false;
+        if (payload.ok) {
+          us.usageData = payload.data || null;
+          us.usageError = '';
+        } else {
+          us.usageError = String(payload.error || '查询时段统计失败');
+        }
+        renderUsageStatsModal();
+      }
+    } catch {}
+  };
+
   window.__aqRenderAccounts = function (payload) {
     try {
       state.accountsMetaLoaded = true;
@@ -16128,15 +20046,25 @@
       }
       state.keepAliveState =
         payload && typeof payload === 'object'
-          ? { accountId: incomingAcct, pools: payload.pools || {} }
-          : { accountId: '', pools: {} };
+          ? {
+              accountId: incomingAcct,
+              pools: payload.pools || {},
+              pendingDeletes: Array.isArray(payload.pendingDeletes) ? payload.pendingDeletes : [],
+              hiddenCascadeIds: Array.isArray(payload.hiddenCascadeIds) ? payload.hiddenCascadeIds : [],
+            }
+          : { accountId: '', pools: {}, pendingDeletes: [], hiddenCascadeIds: [] };
       state.keepAliveLoaded = true;
+      syncHiddenKeepAliveState();
       scheduleKeepAliveDeadlineTimer();
       syncQuotaTooltipKeepAliveInPlace();
-      if (state.keepAliveRunningPools.size === 0) {
-        void maybeRunKeepAlives();
-      }
+      void maybeRunKeepAlives();
       void maybeExecuteBatchWakeStep();
+    } catch {}
+  };
+
+  window.__aqRunKeepAliveCleanup = function () {
+    try {
+      void runKeepAliveCleanupSweep();
     } catch {}
   };
 
@@ -16340,6 +20268,30 @@
         };
         syncFileOpenDefaultControlsInPlace();
       }
+      if (payload && typeof payload.hostCompat === 'object' && payload.hostCompat) {
+        const hc = payload.hostCompat;
+        state.hostCompatBackend = {
+          hostVersion:
+            typeof hc.hostVersion === 'string' && hc.hostVersion
+              ? hc.hostVersion
+              : state.hostCompatBackend.hostVersion,
+          lastOkHostVersion:
+            typeof hc.lastOkHostVersion === 'string'
+              ? hc.lastOkHostVersion
+              : state.hostCompatBackend.lastOkHostVersion,
+          dismissedSig:
+            typeof hc.dismissedSig === 'string'
+              ? hc.dismissedSig
+              : state.hostCompatBackend.dismissedSig,
+          dbSchema: hc.dbSchema && typeof hc.dbSchema === 'object' ? hc.dbSchema : state.hostCompatBackend.dbSchema,
+        };
+        if (hc.dbSchema?.ok === false && !state.compatReport?.failed?.some((f) => f.id === 'sqliteSchema')) {
+          scheduleHostCompatibilityCheck(800);
+        } else if (state.compatReport) {
+          renderQuotaChipContent();
+          syncCompatFallbackPill();
+        }
+      }
       if (payload && typeof payload.fileOpenDefault === 'string') {
         setFileOpenDefaultPref(payload.fileOpenDefault, { notifyDaemon: false });
       }
@@ -16477,7 +20429,7 @@
   injectStyles();
 
   const SELF_MUTATION_IGNORE_SELECTOR =
-    '[data-aq-turn-usage], [data-aq-thinking-btn], [data-aq-thinking-card], [data-aq-native-menu-ext], [data-aq-settings-ext], [data-aq-proj-card], [data-aq-row-grp-btn], [data-aq-titlebar-detach-btn], .aq-conv-width-resizer, #aq-context-chip, #aq-quota-chip, #aq-context-tooltip, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-key-settings-modal, #aq-batch-wake-panel, #aq-batch-toast, #aq-file-toast, #aq-window-toast, #aq-titlebar-tooltip, #aq-turn-tooltip, #aq-sidebar-tabs, #aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-conv-drag-ghost';
+    '[data-aq-turn-usage], [data-aq-thinking-btn], [data-aq-thinking-card], [data-aq-native-menu-ext], [data-aq-settings-ext], [data-aq-proj-card], [data-aq-row-grp-btn], [data-aq-titlebar-detach-btn], [data-aq-slim-thumb], .aq-conv-width-resizer, #aq-context-chip, #aq-quota-chip, #aq-context-tooltip, #aq-quota-tooltip, #aq-acct-quota-tooltip, #aq-qcap-tooltip, #aq-key-settings-modal, #aq-usage-stats-modal, #aq-batch-wake-panel, #aq-batch-toast, #aq-file-toast, #aq-window-toast, #aq-compat-fallback-pill, #aq-titlebar-tooltip, #aq-turn-tooltip, #aq-sidebar-tabs, #aq-conv-groups, #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu, #aq-conv-drag-ghost';
 
   const POPUP_CHROME_SELECTOR = [
     '.settings-modal-container',
@@ -16713,6 +20665,9 @@
   const onDocContextMenuCapture = (ev) => {
     if (!isInstanceAlive()) return;
     recordNativeMenuTargetFromEvent(ev);
+    if (typeof window !== 'undefined') {
+      window.__aqLastFocusAt = Date.now();
+    }
   };
   const onDocPointerDown = (ev) => {
     if (!isInstanceAlive()) return;
@@ -16743,6 +20698,9 @@
       }
     }
     recordNativeMenuTargetFromEvent(ev);
+    if (typeof window !== 'undefined') {
+      window.__aqLastFocusAt = Date.now();
+    }
     if (t?.closest?.('[data-testid="conversation-navigator"]')) {
       const navView = t.closest('[data-testid="conversation-view"]');
       const navVp = navView?.querySelector?.('[data-testid="autoscroll-viewport"]');
@@ -17453,6 +21411,7 @@
   };
   const onDocKeyDown = (ev) => {
     if (!isInstanceAlive()) return;
+    window.__aqLastFocusAt = Date.now();
     if (ev.metaKey || ev.ctrlKey || ev.altKey) {
       snapshotActiveConversationScrollBeforeLeave();
     } else if (
@@ -17508,6 +21467,7 @@
           ev.stopPropagation();
         }
       }
+      if (state.usageStats.open) closeUsageStatsModal();
       if (state.keySettingsOpen) closeKeySettingsModal();
       if (state.quotaTooltipPinned) closeQuotaTooltip();
       if (state.groupMenuTarget) closeGroupMenu();
@@ -17518,6 +21478,9 @@
       if (renameItem && interceptNativeRenameMenuAction(ev, renameItem)) {
         return;
       }
+    }
+    if (ev.target?.closest?.('[data-lexical-editor="true"]')) {
+      ensureMentionProvidersPatched();
     }
   };
   const onDocDblClickCapture = (ev) => {
@@ -17536,7 +21499,20 @@
     }
     requestDetachConversation(hit.cascadeId, hit.title);
   };
+  const onDocFocusInCapture = (ev) => {
+    if (!isInstanceAlive()) return;
+    window.__aqLastFocusAt = Date.now();
+    if (ev.target?.closest?.('[data-lexical-editor="true"]')) {
+      ensureMentionProvidersPatched();
+    }
+  };
+  const onWinFocus = () => {
+    if (!isInstanceAlive()) return;
+    window.__aqLastFocusAt = Date.now();
+  };
   registerGlobalListener(window, 'popstate', onPopState, true);
+  registerGlobalListener(window, 'focus', onWinFocus, true);
+  registerGlobalListener(document, 'focusin', onDocFocusInCapture, true);
   registerGlobalListener(window, 'click', onWinClickCapture, true);
   registerGlobalListener(window, 'contextmenu', onWinContextMenuCapture, true);
   registerGlobalListener(window, 'pointermove', onWinPointerMoveCapture, true);
@@ -17586,6 +21562,8 @@
     state.domObserver?.disconnect();
     state.footerObserver?.disconnect();
     state.footerResizeObserver?.disconnect();
+    cleanupSlimScroll('slimScrollState');
+    cleanupSlimScroll('modalSlimScrollState');
     state.domObserver = null;
     state.footerObserver = null;
     state.footerResizeObserver = null;
@@ -17626,6 +21604,8 @@
     if (state.convWidthDragRaf) cancelAnimationFrame(state.convWidthDragRaf);
     if (state.optimisticExpiryTimer) clearTimeout(state.optimisticExpiryTimer);
     if (state.keepAliveDeadlineTimer) clearTimeout(state.keepAliveDeadlineTimer);
+    state.keepAliveAutoSweepRunning = false;
+    state.keepAliveAutoSweepPending = false;
     if (state.keySettingsTimer) clearTimeout(state.keySettingsTimer);
     if (state.thinkingAutoTimer) clearInterval(state.thinkingAutoTimer);
     try {
@@ -17653,6 +21633,7 @@
     } catch {}
     try {
       cleanupGroupResizeDrag();
+    cleanupUsageStatsDrag();
     } catch {}
     try {
       cleanupConversationPointerDrag();
@@ -17668,11 +21649,15 @@
       el.classList.remove('aq-conv-width-armed');
     });
     document.querySelectorAll('.aq-conv-width-resizer').forEach((el) => el.remove());
+    document.getElementById('aq-hidden-ka-style')?.remove();
     state.optimisticRunningById.clear();
     state.turnConfirmedPeakMsByKey.clear();
     state.nonDaemonBgTaskCids.clear();
     state.keepAliveClaims.clear();
     state.keepAliveRunningPools.clear();
+    state.keepAliveResetJitterByTs.clear();
+    state.keepAlivePoolWakeAfterByKey.clear();
+    state.activeKeepAliveCids.clear();
     state.hiddenKeepAliveCids.clear();
     state.smartStableMap.clear();
     state.trajMetaById = Object.create(null);
@@ -17712,6 +21697,21 @@
     }
     clearDetachedNavTimers();
     state.nativeRouter = null;
+    if (state.reduxSyncTimer) {
+      clearTimeout(state.reduxSyncTimer);
+      state.reduxSyncTimer = null;
+    }
+    if (typeof state.reduxUnsubscribe === 'function') {
+      try {
+        state.reduxUnsubscribe();
+      } catch {}
+    }
+    state.reduxUnsubscribe = null;
+    state.nativeReduxStore = null;
+    state.lastReduxSummariesRef = null;
+    state.lastReduxExtSummariesRef = null;
+    state.lastReduxProjectsRef = null;
+    state.hasReduxTrajSource = false;
     state.detachedCascadeIds.clear();
     state.titlebarDetachBtnEl = null;
     state.titlebarDetachSig = '';
@@ -17721,6 +21721,9 @@
     document.documentElement?.removeAttribute?.('data-aq-detached-chat');
     document.documentElement?.removeAttribute?.('data-aq-platform');
     document.getElementById('aq-turn-tooltip')?.remove();
+    hideQuotaCapTooltip();
+    document.getElementById('aq-qcap-tooltip')?.remove();
+    document.getElementById('aq-usage-stats-modal')?.remove();
     document.querySelectorAll('[data-testid="sidebar-navigation-items"]').forEach((el) => {
       el.removeAttribute('data-aq-nav-inline');
     });
@@ -17747,6 +21750,7 @@
     }
     document.querySelectorAll('[data-aq-pinned-new-grp]').forEach((el) => el.remove());
     document.querySelectorAll('[data-aq-proj-card]').forEach((el) => el.remove());
+    document.querySelectorAll('[data-aq-slim-thumb]').forEach((el) => el.remove());
     document.querySelectorAll('.bg-sidebar[data-aq-tab]').forEach((el) => {
       el.removeAttribute('data-aq-tab');
       el.style.removeProperty('--aq-pinned-height');
@@ -17756,18 +21760,47 @@
     document.querySelectorAll('[data-aq-no-project]').forEach((el) => el.removeAttribute('data-aq-no-project'));
     document.querySelectorAll('[data-aq-native-menu-ext]').forEach((el) => el.remove());
     document.querySelectorAll('[data-aq-settings-ext]').forEach((el) => el.remove());
+    for (let i = 0; i < state.mentionProviderRestores.length; i++) {
+      try {
+        state.mentionProviderRestores[i]();
+      } catch {}
+    }
+    state.mentionProviderRestores = [];
     document.documentElement?.removeAttribute?.('data-aq-hide-collapsed-grp-count');
     document.documentElement?.removeAttribute?.('data-aq-quota-theme');
     document.querySelectorAll('[data-aq-menu-open]').forEach((el) => el.removeAttribute('data-aq-menu-open'));
+    if (state.compatCheckTimer) {
+      clearTimeout(state.compatCheckTimer);
+      state.compatCheckTimer = null;
+    }
+    if (state.compatConfirmTimer) {
+      clearTimeout(state.compatConfirmTimer);
+      state.compatConfirmTimer = null;
+    }
+    if (state.compatCopyTimer) {
+      clearTimeout(state.compatCopyTimer);
+      state.compatCopyTimer = null;
+    }
+    document.getElementById('aq-compat-fallback-pill')?.remove();
     document.querySelectorAll('[data-aq-turn-usage]').forEach((el) => el.remove());
+    if (state.restoreInputFocusCleanup) {
+      try {
+        state.restoreInputFocusCleanup();
+      } catch {}
+      state.restoreInputFocusCleanup = null;
+    }
     resetThinkingTranslateState();
     if (window.__aq_active_token === INSTANCE_TOKEN) {
       delete window.__aq_active_token;
       delete window.__aqRenderTurns;
       delete window.__aqGetWatchedCascadeId;
+      delete window.__aqGetCompatReport;
       delete window.__aqRenderAccounts;
+      delete window.__aqRenderQuotaSummary;
+      delete window.__aqRenderUsageStats;
       delete window.__aqRenderUpdate;
       delete window.__aqRenderKeepAlive;
+      delete window.__aqRunKeepAliveCleanup;
       delete window.__aqResolveKeepAliveClaim;
       delete window.__aqResolveThinkingTranslate;
       delete window.__aqRenderBatchKeepAlive;
@@ -17775,11 +21808,13 @@
       delete window.__aqShowFileToast;
       delete window.__aqApplyDetachedWindow;
       delete window.__aqWindowActionStatus;
+      delete window.__aqRestoreInputFocus;
       delete window.__aqRenderDetachedWindows;
       delete window.__aqFallbackOpenConversation;
       delete window.__aqRenderGroups;
       delete window.__aqHydrated;
       delete window.__aq_version;
+      delete window.__aqLastFocusAt;
       delete window.__aqCleanup;
     }
   };
@@ -17788,10 +21823,13 @@
 
   window.__aqHydrated = false;
   window.__aq_version = INJECT_VERSION;
+  window.__aqLastFocusAt = typeof document.hasFocus === 'function' && document.hasFocus() ? Date.now() : 0;
   ensureWebContextMenuMode();
+  ensureMentionProvidersPatched();
   applyQuotaColorThemeAttr(state.quotaColorTheme);
   applyDetachedChatMode(state.detachedChatMode, { persist: false, notifyDaemon: false });
   checkRoute();
+  scheduleHostCompatibilityCheck(5500);
   void fetchQuota({ force: false, includeUserStatus: true }).then(() => {
     if (!document.hidden) {
       void fetchQuota({ force: true, immediate: true });

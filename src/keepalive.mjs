@@ -43,6 +43,25 @@ function sanitizePoolEntry(raw) {
   };
 }
 
+const MAX_PENDING_DELETES = 40;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function sanitizePendingDeletes(raw) {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const cascadeId = String(item.cascadeId || '').trim().toLowerCase();
+    if (!UUID_RE.test(cascadeId)) continue;
+    const rawAt = Number(item.deleteAfterAt);
+    const deleteAfterAt = Number.isFinite(rawAt) && rawAt > 0 ? Math.round(rawAt) : 0;
+    if (!deleteAfterAt) continue;
+    byId.set(cascadeId, { cascadeId, deleteAfterAt });
+  }
+  const list = [...byId.values()];
+  return list.length > MAX_PENDING_DELETES ? list.slice(list.length - MAX_PENDING_DELETES) : list;
+}
+
 export function readKeepAliveStore(filePath) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return emptyStore();
@@ -61,7 +80,10 @@ export function readKeepAliveStore(filePath) {
         if (!cleanPool) continue;
         pools[cleanPool] = sanitizePoolEntry(pVal);
       }
-      accounts[cleanAcct] = { pools };
+      accounts[cleanAcct] = {
+        pools,
+        pendingDeletes: sanitizePendingDeletes(acctVal?.pendingDeletes),
+      };
     }
     return { version: 1, accounts };
   } catch {
@@ -96,7 +118,9 @@ export function createKeepAliveManager({
   const ensureAccountPools = (accountEmail) => {
     const acctKey = normalizeAccountKey(accountEmail);
     if (!store.accounts[acctKey]) {
-      store.accounts[acctKey] = { pools: {} };
+      store.accounts[acctKey] = { pools: {}, pendingDeletes: [] };
+    } else if (!Array.isArray(store.accounts[acctKey].pendingDeletes)) {
+      store.accounts[acctKey].pendingDeletes = [];
     }
     return { acctKey, pools: store.accounts[acctKey].pools };
   };
@@ -135,7 +159,57 @@ export function createKeepAliveManager({
         };
       }
     }
-    return { accountId: acctKey, pools };
+    const rawPending = store.accounts[acctKey]?.pendingDeletes;
+    const pendingDeletes = Array.isArray(rawPending)
+      ? rawPending.map((item) => ({ cascadeId: item.cascadeId, deleteAfterAt: item.deleteAfterAt }))
+      : [];
+    const hiddenSet = new Set();
+    for (const acct of Object.values(store.accounts)) {
+      if (!Array.isArray(acct?.pendingDeletes)) continue;
+      for (const item of acct.pendingDeletes) {
+        const cid = String(item?.cascadeId || '').trim().toLowerCase();
+        if (UUID_RE.test(cid)) hiddenSet.add(cid);
+      }
+    }
+    return {
+      accountId: acctKey,
+      pools,
+      pendingDeletes,
+      hiddenCascadeIds: [...hiddenSet].sort(),
+    };
+  };
+
+  const queuePendingDelete = ({ accountEmail = '', cascadeId, deleteAfterAt } = {}) => {
+    const cid = String(cascadeId || '').trim().toLowerCase();
+    if (!UUID_RE.test(cid)) return getState(accountEmail);
+    const { acctKey } = ensureAccountPools(accountEmail);
+    const rawAt = Number(deleteAfterAt);
+    const cleanAt = Number.isFinite(rawAt) && rawAt > 0 ? Math.round(rawAt) : nowFn() + 60_000;
+    const existing = store.accounts[acctKey].pendingDeletes || [];
+    const next = sanitizePendingDeletes([...existing, { cascadeId: cid, deleteAfterAt: cleanAt }]);
+    store.accounts[acctKey].pendingDeletes = next;
+    save();
+    return getState(accountEmail);
+  };
+
+  const removePendingDeletes = ({ accountEmail = '', cascadeIds = [] } = {}) => {
+    const dropSet = new Set(
+      (Array.isArray(cascadeIds) ? cascadeIds : [])
+        .map((id) => String(id || '').trim().toLowerCase())
+        .filter((id) => UUID_RE.test(id)),
+    );
+    if (dropSet.size === 0) return getState(accountEmail);
+    const acctKey = normalizeAccountKey(accountEmail);
+    const acct = store.accounts[acctKey];
+    if (!acct || !Array.isArray(acct.pendingDeletes) || acct.pendingDeletes.length === 0) {
+      return getState(accountEmail);
+    }
+    const filtered = acct.pendingDeletes.filter((item) => !dropSet.has(item.cascadeId));
+    if (filtered.length !== acct.pendingDeletes.length) {
+      acct.pendingDeletes = filtered;
+      save();
+    }
+    return getState(accountEmail);
   };
 
   const setPoolEnabled = ({ accountEmail = '', poolKey, enabled }) => {
@@ -232,5 +306,7 @@ export function createKeepAliveManager({
     setPoolModel,
     claimTrigger,
     completeTrigger,
+    queuePendingDelete,
+    removePendingDeletes,
   };
 }

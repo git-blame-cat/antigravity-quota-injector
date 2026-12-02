@@ -106,7 +106,7 @@ function infoPlist(version) {
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleExecutable</key><string>Antigravity Quota Injector</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleIdentifier</key><string>com.zzw6776.antigravity-quota-injector</string>
+  <key>CFBundleIdentifier</key><string>com.git-blame-cat.antigravity-quota-injector</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Antigravity Quota Injector</string>
   <key>CFBundleDisplayName</key><string>Antigravity Quota Injector</string>

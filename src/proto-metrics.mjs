@@ -654,6 +654,102 @@ export function resolveConversationDbPath(cascadeId, conversationsDir) {
   return path.join(conversationsDir, `${cascadeId}.db`);
 }
 
+/**
+ * Lightweight usage-only scan of a conversation SQLite database for aggregate stats.
+ * Reads only user-step timestamps (step_type = 14) and gen_metadata rows, skipping heavy step_payload blobs.
+ */
+export function parseConversationUsageRecords(dbPath) {
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return { ok: false, records: [] };
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
+    const stepCols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => c.name));
+    const userRows = stepCols.has('metadata')
+      ? db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC').all()
+      : db.prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC').all();
+    const userStepIndices = [];
+    const userTurnTsMs = [];
+    let fallbackTsMs = 0;
+    try {
+      fallbackTsMs = Math.round(fs.statSync(dbPath).mtimeMs || 0);
+    } catch {}
+
+    for (let i = 0; i < userRows.length; i++) {
+      const r = userRows[i];
+      userStepIndices.push(Number(r.idx));
+      let tsSec = 0;
+      if (r.metadata instanceof Uint8Array) {
+        const m = parseProto(r.metadata);
+        tsSec = readTimestampSec(m.get(1)) || readTimestampSec(m.get(6)) || 0;
+      }
+      userTurnTsMs.push(tsSec > 0 ? Math.round(tsSec * 1000) : 0);
+    }
+
+    const genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
+    if (genRows.length === 0) {
+      return { ok: true, records: [], turnCount: userStepIndices.length };
+    }
+
+    // Group rows by (turnIdx, model, modelLabel, tier) for compact persistent caching
+    const grouped = new Map();
+    for (let i = 0; i < genRows.length; i++) {
+      const parsed = parseGenMetadataRow(genRows[i]);
+      if (parsed.stepIds.length === 0) continue;
+      const callInput = parsed.inTok + parsed.cacheRead;
+      const totalCallTokens = callInput + parsed.outTok;
+      if (totalCallTokens <= 0) continue;
+
+      const anchorStep = Math.max(...parsed.stepIds);
+      const turnIdx = userStepIndices.length > 0 ? findTurnIndex(userStepIndices, anchorStep) : -1;
+      const tsMs = (turnIdx >= 0 && userTurnTsMs[turnIdx] > 0 ? userTurnTsMs[turnIdx] : 0) || fallbackTsMs;
+      const model = parsed.model || '';
+      const modelLabel = parsed.modelLabel || '';
+      const tier = resolveContextTier(model, callInput, modelLabel);
+      const key = `${turnIdx}|${model}|${modelLabel}|${tier}`;
+
+      let rec = grouped.get(key);
+      if (!rec) {
+        rec = {
+          tsMs,
+          turnIdx,
+          model,
+          modelLabel,
+          tier,
+          calls: 0,
+          uncachedIn: 0,
+          cachedIn: 0,
+          out: 0,
+          think: 0,
+        };
+        grouped.set(key, rec);
+      }
+      rec.calls += 1;
+      rec.uncachedIn += parsed.inTok;
+      rec.cachedIn += parsed.cacheRead;
+      rec.out += parsed.outTok;
+      rec.think += parsed.thinkTok;
+    }
+
+    return {
+      ok: true,
+      records: [...grouped.values()],
+      turnCount: userStepIndices.length,
+    };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/locked|busy/i.test(msg)) {
+      return { ok: false, transientError: true, records: [] };
+    }
+    return { ok: false, records: [], error: msg };
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
 function hasNonWhitespaceUtf8Bytes(buf) {
   if (!(buf instanceof Uint8Array) || buf.length === 0) return false;
   if (buf.length > 64 && (buf[0] > 0x20 || buf[buf.length - 1] > 0x20)) {
@@ -742,5 +838,65 @@ export function extractLatestTurnThinking(dbPath) {
     try {
       db?.close();
     } catch {}
+  }
+}
+
+/**
+ * Read-only schema check against the newest local conversation SQLite database.
+ * Skips cleanly when no conversation DB exists yet or when SQLite is transiently busy.
+ */
+export function checkConversationDbCompatibility(conversationsDir) {
+  try {
+    if (!conversationsDir || !fs.existsSync(conversationsDir)) {
+      return { ok: true, skipped: true, reason: 'no-conversations-dir' };
+    }
+    const entries = fs.readdirSync(conversationsDir, { withFileTypes: true });
+    let newestPath = '';
+    let newestMtime = -1;
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      if (!ent.isFile() || !ent.name.endsWith('.db')) continue;
+      const full = path.join(conversationsDir, ent.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.size > 0 && st.mtimeMs > newestMtime) {
+          newestMtime = st.mtimeMs;
+          newestPath = full;
+        }
+      } catch {}
+    }
+    if (!newestPath) {
+      return { ok: true, skipped: true, reason: 'no-db-files' };
+    }
+    let db = null;
+    try {
+      db = new DatabaseSync(newestPath, { readOnly: true, timeout: 200 });
+      const cols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => String(c.name || '')));
+      if (cols.size === 0) {
+        return { ok: false, skipped: false, reason: '本地会话库缺少 steps 表' };
+      }
+      const required = ['idx', 'step_type', 'status', 'step_payload'];
+      const missing = required.filter((col) => !cols.has(col));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          skipped: false,
+          reason: `本地会话库 steps 表缺少字段: ${missing.join(', ')}`,
+        };
+      }
+      return { ok: true, skipped: false };
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/locked|busy/i.test(msg)) {
+        return { ok: true, skipped: true, reason: 'db-busy' };
+      }
+      return { ok: false, skipped: false, reason: `本地会话库读取异常: ${msg.slice(0, 80)}` };
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  } catch {
+    return { ok: true, skipped: true, reason: 'fs-skipped' };
   }
 }

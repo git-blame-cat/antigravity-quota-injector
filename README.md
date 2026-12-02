@@ -11,7 +11,7 @@
 
 ### macOS
 
-1. 从 [GitHub Releases](https://github.com/zzw6776/antigravity-quota-injector/releases) 下载对应架构的安装包：Apple Silicon 选择 `Antigravity-Quota-Injector-<版本号>-macos-arm64.dmg`，Intel Mac 选择 `Antigravity-Quota-Injector-<版本号>-macos-x64.dmg`。
+1. 从 [GitHub Releases](https://github.com/git-blame-cat/antigravity-quota-injector/releases) 下载对应架构的安装包：Apple Silicon 选择 `Antigravity-Quota-Injector-<版本号>-macos-arm64.dmg`，Intel Mac 选择 `Antigravity-Quota-Injector-<版本号>-macos-x64.dmg`。
 2. 打开 DMG，将 `Antigravity Quota Injector.app` 拖入“应用程序”。
 3. 双击 `Antigravity Quota Injector`：
    - 若 Antigravity 未打开，会自动拉起 Antigravity 并开始注入；
@@ -22,7 +22,7 @@
 
 ### Windows
 
-1. 从 [GitHub Releases](https://github.com/zzw6776/antigravity-quota-injector/releases) 下载 `Antigravity-Quota-Injector-<版本号>-windows-x64-Setup.exe`。
+1. 从 [GitHub Releases](https://github.com/git-blame-cat/antigravity-quota-injector/releases) 下载 `Antigravity-Quota-Injector-<版本号>-windows-x64-Setup.exe`。
 2. 运行安装程序（默认安装到 `%LOCALAPPDATA%\Programs\Antigravity Quota Injector`，仅创建桌面与开始菜单快捷方式，**不设置开机自启动**）。
 3. 双击桌面或开始菜单中的 `Antigravity Quota Injector`（无黑窗）：
    - 若 Antigravity 未打开，会自动拉起 `Antigravity.exe` 并开始注入；

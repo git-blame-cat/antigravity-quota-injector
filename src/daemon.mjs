@@ -34,6 +34,7 @@ import {
 import {
   createFollowAppController,
   isAntigravityProcessRunning,
+  readAntigravityHostVersion,
   stopDaemonPid,
 } from './platform.mjs';
 import {
@@ -43,6 +44,7 @@ import {
 } from './batch-keepalive.mjs';
 import { createKeepAliveManager } from './keepalive.mjs';
 import {
+  checkConversationDbCompatibility,
   extractLatestTurnThinking,
   getDbSignature,
   parseConversationTurns,
@@ -66,11 +68,14 @@ import {
   triggerNativeNewWindowViaCdp,
 } from './detached-window.mjs';
 import { TokenPricingManager } from './token-pricing.mjs';
+import { createUsageStatsManager } from './usage-stats.mjs';
 import {
   DEFAULT_QUOTA_COLOR_THEME,
   readUiPrefsStore,
   resolveSavedDetachedBounds,
+  sanitizeCompatStatePref,
   sanitizeWindowBounds,
+  updateCompatStatePref,
   updateConversationWidthPref,
   updateDetachedWindowBoundsPref,
   updateFileOpenDefaultPref,
@@ -433,14 +438,14 @@ export async function stopRunningDaemon(channel = 'stable') {
 }
 
 const TARGET_PROBE_BACKOFF_MS = [0, 0, 2_000, 3_000, 5_000, 10_000, 60_000];
-const TARGET_LOADING_GRACE_LIMIT = 20;
+const TARGET_LOADING_GRACE_MS = 6_000;
 
 export function createTargetAttachTracker({
   nowFn = () => Date.now(),
   backoffScheduleMs = TARGET_PROBE_BACKOFF_MS,
-  loadingGraceLimit = TARGET_LOADING_GRACE_LIMIT,
+  loadingGraceMs = TARGET_LOADING_GRACE_MS,
 } = {}) {
-  const states = new Map(); // targetId -> { fails, loadingPolls, until }
+  const states = new Map(); // targetId -> { fails, loadingSince, until }
 
   return {
     shouldSkip(targetId) {
@@ -451,24 +456,28 @@ export function createTargetAttachTracker({
       states.delete(targetId);
     },
     markFailure(targetId, { readyState = '' } = {}) {
-      const prev = states.get(targetId) || { fails: 0, loadingPolls: 0, until: 0 };
+      const now = nowFn();
+      const prev = states.get(targetId) || { fails: 0, loadingSince: 0, until: 0 };
       const isLoading = Boolean(readyState && readyState !== 'complete');
-      if (isLoading && prev.loadingPolls < loadingGraceLimit) {
-        const next = {
-          fails: prev.fails,
-          loadingPolls: prev.loadingPolls + 1,
-          until: 0,
-        };
-        states.set(targetId, next);
-        return next;
+      if (isLoading) {
+        const loadingSince = prev.loadingSince || now;
+        if (now - loadingSince < loadingGraceMs) {
+          const next = {
+            fails: prev.fails,
+            loadingSince,
+            until: 0,
+          };
+          states.set(targetId, next);
+          return next;
+        }
       }
       const nextFails = prev.fails + 1;
       const idx = Math.min(nextFails - 1, backoffScheduleMs.length - 1);
       const delayMs = Math.max(0, Number(backoffScheduleMs[idx] ?? 60_000));
       const next = {
         fails: nextFails,
-        loadingPolls: prev.loadingPolls,
-        until: delayMs > 0 ? nowFn() + delayMs : 0,
+        loadingSince: prev.loadingSince,
+        until: delayMs > 0 ? now + delayMs : 0,
       };
       states.set(targetId, next);
       return next;
@@ -533,11 +542,15 @@ export async function runDaemon({
   let batchDriverInFlight = false;
   const attached = new Map(); // targetId -> session state
   const attachingIds = new Set(); // in-flight attachTarget guard
+  const attachingPromises = new Map(); // targetId -> Promise<void>
   const focusInFlight = new Map(); // targetId -> Promise<focusRes>
   const targetAttachTracker = createTargetAttachTracker();
   const detachedWindows = createDetachedWindowCoordinator();
   let pendingDetachedRestore = null;
   let batchSavedDetachedItems = [];
+  let batchSavedMainItems = [];
+  let batchSavedFocusTarget = null;
+  let batchSavedExpectedMainCount = 0;
   let lastDetachedBroadcastSig = '';
   let lastAccessibilityPromptAt = 0;
   const turnsCache = new Map(); // dbPath -> { sig, payload }
@@ -564,8 +577,92 @@ export async function runDaemon({
     refreshOnInitialize: !once,
   });
   await pricingManager.initialize();
+  const usageStatsManager = createUsageStatsManager({
+    stateDir: paths.stateDir,
+    conversationsDir: paths.conversationsDir,
+    pricingManager,
+    log,
+  });
+  const pushQuotaSummaryToSession = async (session) => {
+    if (!session?.client?.isOpen() || !session.hostConfirmed) return;
+    try {
+      const payload = usageStatsManager.getQuotaSummaryPayload();
+      await session.client.send('Runtime.evaluate', {
+        expression: `window.__aqRenderQuotaSummary && window.__aqRenderQuotaSummary(${JSON.stringify(payload)})`,
+        returnByValue: false,
+      });
+    } catch {}
+  };
+  const pushQuotaSummaryToAllSessions = async () => {
+    for (const s of attached.values()) {
+      await pushQuotaSummaryToSession(s);
+    }
+  };
+  const handleUsageStatsAction = async (session, rawPayload) => {
+    if (!session?.client?.isOpen() || !session.hostConfirmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(String(rawPayload || '{}'));
+    } catch {
+      return;
+    }
+    const type = String(msg?.type || '');
+    const requestId = String(msg?.requestId || '');
+    const pushResult = async (payload) => {
+      try {
+        await session.client.send('Runtime.evaluate', {
+          expression: `window.__aqRenderUsageStats && window.__aqRenderUsageStats(${JSON.stringify(payload)})`,
+          returnByValue: false,
+        });
+      } catch {}
+    };
+    try {
+      if (type === 'get-summary') {
+        await pushQuotaSummaryToSession(session);
+        return;
+      }
+      if (type === 'get-history') {
+        const data = usageStatsManager.getQuotaHistoryPayload({
+          email: String(msg?.email || ''),
+          window: String(msg?.window || 'all'),
+        });
+        await pushResult({ type: 'history', requestId, ok: true, data });
+        return;
+      }
+      if (type === 'delete-history-item') {
+        usageStatsManager.deleteHistoryItem({
+          email: String(msg?.email || ''),
+          id: String(msg?.id || ''),
+        });
+        const data = usageStatsManager.getQuotaHistoryPayload({
+          email: String(msg?.filterEmail || ''),
+          window: String(msg?.filterWindow || 'all'),
+        });
+        await pushResult({ type: 'history', requestId, ok: true, data });
+        await pushQuotaSummaryToAllSessions();
+        return;
+      }
+      if (type === 'query-usage') {
+        const data = await usageStatsManager.queryTimeRangeStats({
+          preset: String(msg?.preset || '7d'),
+          startMs: Number(msg?.startMs || 0),
+          endMs: Number(msg?.endMs || 0),
+          forceRefresh: Boolean(msg?.forceRefresh),
+        });
+        await pushResult({ type: 'usage', requestId, ok: true, data });
+      }
+    } catch (err) {
+      await pushResult({
+        type: type === 'get-history' || type === 'delete-history-item' ? 'history' : 'usage',
+        requestId,
+        ok: false,
+        error: String(err?.message || '统计查询失败'),
+      });
+    }
+  };
   const unsubscribePricing = pricingManager.onChange(() => {
     wakeDaemonLoop();
+    void pushQuotaSummaryToAllSessions();
   });
 
   const pushUpdateToSession = async (session) => {
@@ -768,10 +865,27 @@ export async function runDaemon({
     return cachedEditors;
   };
 
+  let cachedHostCompatSnapshot = null;
+  let cachedHostCompatAt = 0;
+  const getHostCompatBackendSnapshot = (force = false) => {
+    const now = Date.now();
+    if (!force && cachedHostCompatSnapshot && now - cachedHostCompatAt < 30_000) {
+      return cachedHostCompatSnapshot;
+    }
+    cachedHostCompatSnapshot = {
+      hostVersion: readAntigravityHostVersion({ channel, stateDir: paths.stateDir }),
+      dbSchema: checkConversationDbCompatibility(paths.conversationsDir),
+    };
+    cachedHostCompatAt = now;
+    return cachedHostCompatSnapshot;
+  };
+
   const pushUiPrefsToSession = async (session, extra = {}) => {
     if (!session?.client?.isOpen() || !session.hostConfirmed) return;
     const store = extra.store || readUiPrefsStore(paths.uiPrefsFile);
     const editors = getDetectedEditors(Boolean(extra.refreshEditors));
+    const compatBackend = getHostCompatBackendSnapshot(Boolean(extra.refreshCompat));
+    const compatSaved = sanitizeCompatStatePref(store.compatState);
     const envAiKey = String(process.env.AQ_AI_API_KEY || process.env.ZHIPU_API_KEY || '').trim();
     const effectiveAiKey = userCfg.aiApiKey || envAiKey;
     const payload = {
@@ -781,6 +895,12 @@ export async function runDaemon({
       showCollapsedGroupCount: store.showCollapsedGroupCount !== false,
       fileOpenDefault: store.fileOpenDefault || 'builtin',
       quotaColorTheme: store.quotaColorTheme || DEFAULT_QUOTA_COLOR_THEME,
+      hostCompat: {
+        hostVersion: compatBackend.hostVersion || '',
+        lastOkHostVersion: compatSaved.lastOkHostVersion || '',
+        dismissedSig: compatSaved.dismissedSig || '',
+        dbSchema: compatBackend.dbSchema,
+      },
       externalEditors: {
         platform: editors.platform || process.platform,
         options: Array.isArray(editors.options) ? editors.options : [],
@@ -847,6 +967,18 @@ export async function runDaemon({
     }
     if (type === 'set-quota-color-theme') {
       const store = updateQuotaColorThemePref(paths.uiPrefsFile, msg?.theme);
+      await pushUiPrefsToAllSessions({ store });
+      return;
+    }
+    if (type === 'set-compat-state') {
+      const patch = {};
+      if (typeof msg?.lastOkHostVersion === 'string') {
+        patch.lastOkHostVersion = msg.lastOkHostVersion;
+      }
+      if (typeof msg?.dismissedSig === 'string') {
+        patch.dismissedSig = msg.dismissedSig;
+      }
+      const store = updateCompatStatePref(paths.uiPrefsFile, patch);
       await pushUiPrefsToAllSessions({ store });
       return;
     }
@@ -979,7 +1111,9 @@ export async function runDaemon({
           }
           const unattached = newTargets.filter((t) => !attached.has(t.id) && !attachingIds.has(t.id));
           if (unattached.length > 0) {
-            await Promise.allSettled(unattached.map((t) => attachTarget(t)));
+            await Promise.allSettled(
+              unattached.map((t) => attachTarget(t, { bypassBackoff: true }))
+            );
           }
         }
       }
@@ -1086,6 +1220,17 @@ export async function runDaemon({
         await new Promise((r) => setTimeout(r, 90));
       }
       if (!curInfo || !session.client.isOpen()) return;
+      const sameSize =
+        Math.abs(Math.round(curInfo.width) - clean.width) <= 4 &&
+        Math.abs(Math.round(curInfo.height) - clean.height) <= 4;
+      const samePos =
+        !applyPosition ||
+        (Math.abs(Math.round(curInfo.x) - clean.x) <= 4 &&
+          Math.abs(Math.round(curInfo.y) - clean.y) <= 4);
+      if (sameSize && samePos) {
+        session.lastDetachedBounds = clean;
+        return;
+      }
       const boundsRes = await setAntigravityWindowBounds({
         title: curInfo.title,
         curBounds: {
@@ -1111,9 +1256,11 @@ export async function runDaemon({
     } catch {}
   };
 
-  const snapshotOpenDetachedWindows = async () => {
+  const snapshotWindowsBeforeRestart = async (initiatingSession = null) => {
     const sessions = [...attached.values()].filter((s) => s?.client?.isOpen() && s.hostConfirmed);
-    if (sessions.length === 0) return [];
+    if (sessions.length === 0) {
+      return { detachedItems: [], focusTarget: null };
+    }
     const results = await Promise.allSettled(
       sessions.map(async (s) => {
         const evalRes = await s.client.send('Runtime.evaluate', {
@@ -1122,7 +1269,10 @@ export async function runDaemon({
             const watched = window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : '';
             const urlMatch = String(window.location?.pathname || '').match(/\\/c\\/([0-9a-f-]{36})/i);
             const cid = watched || (urlMatch ? urlMatch[1] : '');
-            const title = String(document.title || '').replace(/\\s*-\\s*Antigravity$/i, '').trim();
+            const fullTitle = String(document.title || '').trim();
+            const title = fullTitle.replace(/\\s*-\\s*Antigravity(?:\\s*-\\s*Insiders)?$/i, '').trim();
+            const hasFocus = Boolean(document.hasFocus && document.hasFocus());
+            const lastFocusAt = Number(window.__aqLastFocusAt || 0) || 0;
             let maximized = false;
             try {
               const m = await window.electronNative?.isMaximized?.();
@@ -1135,7 +1285,7 @@ export async function runDaemon({
               height: Math.round(window.outerHeight),
               maximized,
             };
-            return { detached, cid, title, bounds };
+            return { detached, cid, fullTitle, title, hasFocus, lastFocusAt, bounds };
           })()`,
           awaitPromise: true,
           returnByValue: true,
@@ -1143,51 +1293,154 @@ export async function runDaemon({
         const val = evalRes?.result?.result?.value;
         const detached = typeof val?.detached === 'boolean' ? val.detached : detachedWindows.isDetachedTarget(s.targetId);
         const cid = String(val?.cid || s.pendingDetach?.cascadeId || s.activeCascadeId || '').trim();
+        const fullTitle = String(val?.fullTitle || '').trim();
         const title = String(val?.title || '').trim();
+        const hasFocus = val?.hasFocus === true;
+        const lastFocusAt = Number(val?.lastFocusAt || 0) || 0;
         const bounds = sanitizeWindowBounds(val?.bounds) || sanitizeWindowBounds(s.lastDetachedBounds);
-        return { detached, cid, title, bounds };
+        return {
+          session: s,
+          detached,
+          cid,
+          fullTitle,
+          title,
+          hasFocus,
+          lastFocusAt,
+          bounds,
+        };
       })
     );
     const seen = new Set();
-    const items = [];
+    const detachedItems = [];
+    const mainItems = [];
+    let expectedMainCount = 0;
+    let bestFocusSnap = null;
+    const isBetterFocusCandidate = (cand, best) => {
+      if (!best) return true;
+      if (cand.hasFocus !== best.hasFocus) return cand.hasFocus;
+      if (cand.lastFocusAt !== best.lastFocusAt) return cand.lastFocusAt > best.lastFocusAt;
+      if (cand.isInitiator !== best.isInitiator) return cand.isInitiator;
+      return false;
+    };
+
     for (const r of results) {
-      if (r.status !== 'fulfilled' || !r.value?.detached) continue;
-      const cid = r.value.cid;
+      if (r.status !== 'fulfilled' || !r.value) continue;
+      const snap = r.value;
+      const isInitiator = Boolean(initiatingSession && snap.session === initiatingSession);
+      const focusCandidate = { ...snap, isInitiator };
+      if (
+        (focusCandidate.hasFocus || focusCandidate.lastFocusAt > 0 || focusCandidate.isInitiator) &&
+        isBetterFocusCandidate(focusCandidate, bestFocusSnap)
+      ) {
+        bestFocusSnap = focusCandidate;
+      }
+
+      if (!snap.detached) {
+        expectedMainCount += 1;
+        mainItems.push({
+          cascadeId: UUID_RE.test(snap.cid) ? snap.cid : '',
+          fullTitle: snap.fullTitle || '',
+          shortTitle: snap.title || '',
+          bounds: snap.bounds || null,
+        });
+        continue;
+      }
+      const cid = snap.cid;
       if (!UUID_RE.test(cid)) continue;
       const key = cid.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      if (r.value.bounds) {
+      if (snap.bounds) {
         try {
-          updateDetachedWindowBoundsPref(paths.uiPrefsFile, { cascadeId: cid, bounds: r.value.bounds });
+          updateDetachedWindowBoundsPref(paths.uiPrefsFile, { cascadeId: cid, bounds: snap.bounds });
         } catch {}
       }
-      items.push({ cascadeId: cid, title: r.value.title || '', bounds: r.value.bounds || null });
-      if (items.length >= 8) break;
+      detachedItems.push({ cascadeId: cid, title: snap.title || '', bounds: snap.bounds || null });
+      if (detachedItems.length >= 8) break;
     }
-    return items;
+
+    const focusTarget = bestFocusSnap
+      ? {
+          detached: Boolean(bestFocusSnap.detached),
+          cascadeId: UUID_RE.test(bestFocusSnap.cid) ? bestFocusSnap.cid : '',
+          fullTitle: bestFocusSnap.fullTitle || '',
+          shortTitle: bestFocusSnap.title || '',
+          bounds: bestFocusSnap.bounds || null,
+        }
+      : null;
+
+    if (focusTarget?.detached && focusTarget.cascadeId) {
+      const targetLower = focusTarget.cascadeId.toLowerCase();
+      const idx = detachedItems.findIndex((it) => it.cascadeId.toLowerCase() === targetLower);
+      if (idx >= 0 && idx < detachedItems.length - 1) {
+        const [focusedItem] = detachedItems.splice(idx, 1);
+        detachedItems.push(focusedItem);
+      }
+    }
+
+    return { detachedItems, mainItems, focusTarget, expectedMainCount };
   };
 
-  const scheduleDetachedRestoreAfterRestart = (items, prevTargetIds) => {
+  const schedulePostRestartRestore = ({
+    items = [],
+    mainItems = [],
+    focusTarget = null,
+    expectedMainCount = 0,
+    prevTargetIds = null,
+  } = {}) => {
     const list = Array.isArray(items)
       ? items.filter((it) => UUID_RE.test(String(it?.cascadeId || '').trim()))
       : [];
-    if (list.length === 0) {
+    const mains = Array.isArray(mainItems)
+      ? mainItems.filter((it) => it && typeof it === 'object')
+      : [];
+    const cleanFocus =
+      focusTarget && typeof focusTarget === 'object'
+        ? {
+            detached: Boolean(focusTarget.detached),
+            cascadeId: UUID_RE.test(String(focusTarget.cascadeId || '').trim())
+              ? String(focusTarget.cascadeId).trim()
+              : '',
+            fullTitle: String(focusTarget.fullTitle || '').trim(),
+            shortTitle: String(focusTarget.shortTitle || '').trim(),
+            bounds: sanitizeWindowBounds(focusTarget.bounds),
+          }
+        : null;
+    if (list.length === 0 && !cleanFocus && !mains.some((m) => UUID_RE.test(String(m?.cascadeId || '')))) {
       pendingDetachedRestore = null;
       return;
     }
+    const cleanMainCount = Math.max(
+      cleanFocus && !cleanFocus.detached ? 1 : 0,
+      mains.length,
+      Number(expectedMainCount) || 0
+    );
     pendingDetachedRestore = {
       items: list,
+      mainItems: mains,
+      focusTarget: cleanFocus,
+      expectedMainCount: cleanMainCount,
       prevTargetIds: new Set(prevTargetIds || []),
       armedAt: Date.now(),
+      firstReadyAt: 0,
       expiresAt: Date.now() + 35_000,
       running: false,
     };
-    log(`[detached-window] scheduled auto-restore for ${list.length} detached window(s) after account switch`);
+    log(
+      `[detached-window] scheduled post-restart restore: ${list.length} detached, ${cleanMainCount} main expected, focusTarget=${cleanFocus ? `${cleanFocus.detached ? 'detached' : 'main'}:${cleanFocus.cascadeId || cleanFocus.shortTitle || 'unknown'}` : 'none'}`
+    );
     wakeDaemonLoop();
   };
 
-  const focusDetachedSession = async (targetSession, { promptIfUntrusted = true } = {}) => {
+  const focusWindowSession = async (
+    targetSession,
+    {
+      promptIfUntrusted = true,
+      preferNonMain = true,
+      restoreComposerFocus = false,
+      restoreCascadeId = '',
+    } = {}
+  ) => {
     if (!targetSession?.client?.isOpen() || !targetSession.hostConfirmed) {
       return { ok: false, reason: 'target-closed' };
     }
@@ -1196,49 +1449,53 @@ export async function runDaemon({
       return existingInFlight;
     }
     const runFocus = (async () => {
-      const titleRes = await targetSession.client.send('Runtime.evaluate', {
-        expression: 'String(document.title || "")',
+      const infoRes = await targetSession.client.send('Runtime.evaluate', {
+        expression: `({
+          title: String(document.title || ""),
+          x: Math.round(window.screenX),
+          y: Math.round(window.screenY),
+          width: Math.round(window.outerWidth),
+          height: Math.round(window.outerHeight),
+        })`,
         returnByValue: true,
       });
-      const title = String(titleRes?.result?.result?.value || '').trim();
+      const infoVal = infoRes?.result?.result?.value;
+      const title = String(infoVal?.title || '').trim();
+      const curBounds =
+        infoVal && Number(infoVal.width) >= 200 && Number(infoVal.height) >= 200
+          ? {
+              x: Math.round(Number(infoVal.x)),
+              y: Math.round(Number(infoVal.y)),
+              width: Math.round(Number(infoVal.width)),
+              height: Math.round(Number(infoVal.height)),
+            }
+          : null;
       const canPromptNow =
         promptIfUntrusted &&
         process.platform === 'darwin' &&
         Date.now() - lastAccessibilityPromptAt >= 60_000;
       const [raiseRes] = await Promise.all([
-        raiseAntigravityWindowByTitle({ title, channel, promptIfUntrusted: canPromptNow }),
+        raiseAntigravityWindowByTitle({
+          title,
+          curBounds,
+          preferNonMain,
+          channel,
+          promptIfUntrusted: canPromptNow,
+        }),
         targetSession.client.send('Page.bringToFront', {}),
       ]);
-      await new Promise((r) => setTimeout(r, 90));
-      const focusCheck = await targetSession.client.send('Runtime.evaluate', {
-        expression: 'Boolean(document.hasFocus && document.hasFocus())',
-        returnByValue: true,
-      });
-      let hasFocus = focusCheck?.result?.result?.value === true;
-      if (hasFocus) {
-        return { ok: true, hasFocus: true };
-      }
-      // On macOS, AXRaise cannot switch Spaces away from a full-screen Space even when AXWindows
-      // lists the target window; pressing the app's native Window menu item switches Spaces cleanly.
-      if (process.platform === 'darwin' && raiseRes?.via === 'raised') {
-        const menuRaiseRes = await raiseAntigravityWindowByTitle({
-          title,
-          channel,
-          promptIfUntrusted: false,
-          preferWindowMenu: true,
-        });
-        if (menuRaiseRes?.ok === true) {
-          await new Promise((r) => setTimeout(r, 150));
-          const retryFocus = await targetSession.client.send('Runtime.evaluate', {
-            expression: 'Boolean(document.hasFocus && document.hasFocus())',
+      const ok = raiseRes?.ok === true;
+      if (ok && restoreComposerFocus && targetSession.client.isOpen()) {
+        try {
+          const arg = JSON.stringify({ cascadeId: String(restoreCascadeId || '').trim() });
+          await targetSession.client.send('Runtime.evaluate', {
+            expression: `window.__aqRestoreInputFocus ? window.__aqRestoreInputFocus(${arg}) : false`,
             returnByValue: true,
           });
-          hasFocus = retryFocus?.result?.result?.value === true;
-          return { ok: true, hasFocus };
-        }
+        } catch {}
       }
-      if (raiseRes?.ok === true) {
-        return { ok: true, hasFocus };
+      if (ok) {
+        return { ok: true, via: raiseRes.via };
       }
       const permissionDenied = Boolean(raiseRes?.permissionDenied);
       if (permissionDenied && canPromptNow) {
@@ -1258,6 +1515,7 @@ export async function runDaemon({
     focusInFlight.set(targetSession.targetId, runFocus);
     return runFocus;
   };
+  const focusDetachedSession = focusWindowSession;
 
   const detachConversationFromSession = async (
     session,
@@ -1362,6 +1620,91 @@ export async function runDaemon({
     return { ok: false, reason: 'awaiting-shortcut' };
   };
 
+  const resolveRestoredFocusSession = async (restore, fallbackHostSession) => {
+    const target = restore?.focusTarget;
+    if (!target) return null;
+    if (target.detached && target.cascadeId) {
+      const detachedMatch = findExistingDetachedSessionByCid(target.cascadeId);
+      if (detachedMatch) {
+        return { session: detachedMatch, exactMatch: true };
+      }
+      return null;
+    }
+
+    const candidates = [...attached.values()].filter(
+      (s) =>
+        s?.client?.isOpen() &&
+        s.hostConfirmed &&
+        !restore.prevTargetIds.has(s.targetId) &&
+        !detachedWindows.isDetachedTarget(s.targetId)
+    );
+    if (candidates.length === 0) {
+      return fallbackHostSession ? { session: fallbackHostSession, exactMatch: false } : null;
+    }
+
+    const targetCidLower = target.cascadeId ? target.cascadeId.toLowerCase() : '';
+    if (targetCidLower) {
+      const byCid = candidates.find(
+        (s) => String(s.activeCascadeId || '').trim().toLowerCase() === targetCidLower
+      );
+      if (byCid) {
+        return { session: byCid, exactMatch: true };
+      }
+    }
+
+    const norm = (str) => String(str || '').trim().toLowerCase();
+    const targetFullNorm = norm(target.fullTitle);
+    const targetShortNorm = norm(target.shortTitle);
+    const candMeta = [];
+    for (const cand of candidates) {
+      try {
+        const metaRes = await cand.client.send('Runtime.evaluate', {
+          expression: `({
+            title: String(document.title || ""),
+            x: Math.round(window.screenX),
+            y: Math.round(window.screenY),
+            width: Math.round(window.outerWidth),
+            height: Math.round(window.outerHeight),
+          })`,
+          returnByValue: true,
+        });
+        const val = metaRes?.result?.result?.value;
+        const rawTitle = String(val?.title || '');
+        const liveFull = norm(rawTitle);
+        const liveShort = norm(rawTitle.replace(/\s*-\s*Antigravity(?:\s*-\s*Insiders)?$/i, ''));
+        if (
+          (targetFullNorm && liveFull === targetFullNorm) ||
+          (targetShortNorm && liveShort === targetShortNorm)
+        ) {
+          return { session: cand, exactMatch: true };
+        }
+        candMeta.push({ cand, val });
+      } catch {}
+    }
+
+    if (target.bounds && candMeta.length > 0) {
+      let bestBoundsCand = null;
+      let bestBoundsDiff = 61;
+      for (const { cand, val } of candMeta) {
+        if (!val || Number(val.width) < 200 || Number(val.height) < 200) continue;
+        const diff =
+          Math.abs(Math.round(Number(val.x)) - target.bounds.x) +
+          Math.abs(Math.round(Number(val.y)) - target.bounds.y) +
+          Math.abs(Math.round(Number(val.width)) - target.bounds.width) +
+          Math.abs(Math.round(Number(val.height)) - target.bounds.height);
+        if (diff < bestBoundsDiff) {
+          bestBoundsDiff = diff;
+          bestBoundsCand = cand;
+        }
+      }
+      if (bestBoundsCand) {
+        return { session: bestBoundsCand, exactMatch: true };
+      }
+    }
+
+    return fallbackHostSession ? { session: fallbackHostSession, exactMatch: false } : { session: candidates[0], exactMatch: false };
+  };
+
   const maybeRunPendingDetachedRestore = () => {
     const restore = pendingDetachedRestore;
     if (!restore || restore.running || stopping || switchInFlight || batchStore.getRaw().active) {
@@ -1371,89 +1714,197 @@ export async function runDaemon({
       pendingDetachedRestore = null;
       return;
     }
+    if (attachingPromises.size > 0) return;
+
     const candidates = [...attached.values()].filter(
-      (s) => s?.client?.isOpen() && s.hostConfirmed && !restore.prevTargetIds.has(s.targetId)
+      (s) =>
+        s?.client?.isOpen() &&
+        s.hostConfirmed &&
+        !restore.prevTargetIds.has(s.targetId) &&
+        !detachedWindows.isDetachedTarget(s.targetId)
     );
     if (candidates.length === 0) return;
 
     restore.running = true;
     void (async () => {
       try {
-        let hostSession = null;
+        const readyMains = [];
         for (const s of candidates) {
-          const checkRes = await s.client.send('Runtime.evaluate', {
-            expression:
-              'Boolean(window.__aqHydrated && document.querySelector("[data-testid=sidebar-split], .bg-sidebar"))',
-            returnByValue: true,
-          });
-          if (checkRes?.result?.result?.value === true) {
-            hostSession = s;
-            break;
-          }
+          try {
+            const checkRes = await s.client.send('Runtime.evaluate', {
+              expression:
+                'Boolean(window.__aqHydrated && document.querySelector("[data-testid=sidebar-split], .bg-sidebar"))',
+              returnByValue: true,
+            });
+            if (checkRes?.result?.result?.value === true) {
+              readyMains.push(s);
+            }
+          } catch {}
         }
-        if (!hostSession) {
-          if (pendingDetachedRestore === restore) {
-            restore.running = false;
-          }
+        if (readyMains.length === 0) {
+          if (pendingDetachedRestore === restore) restore.running = false;
           return;
         }
-
-        await new Promise((r) => setTimeout(r, 600));
+        if (!restore.firstReadyAt) {
+          restore.firstReadyAt = Date.now();
+        }
+        // Wait for remaining expected workspace main windows without blocking single-window restores
         if (
-          stopping ||
-          switchInFlight ||
-          batchStore.getRaw().active ||
-          pendingDetachedRestore !== restore ||
-          !hostSession.client.isOpen()
+          readyMains.length < restore.expectedMainCount &&
+          Date.now() - restore.firstReadyAt < 3_000
         ) {
           if (pendingDetachedRestore === restore) restore.running = false;
           return;
         }
 
-        const total = restore.items.length;
-        await pushWindowActionStatus(hostSession, {
-          status: 'opening',
-          message: `正在自动恢复 ${total} 个独立聊天窗…`,
-        });
-
-        let restoredCount = 0;
-        for (let i = 0; i < restore.items.length; i += 1) {
-          if (
-            stopping ||
-            switchInFlight ||
-            batchStore.getRaw().active ||
-            !hostSession.client.isOpen()
-          ) {
-            break;
+        const hostSession = readyMains[0];
+        const savedMainsWithCid = (Array.isArray(restore.mainItems) ? restore.mainItems : []).filter((m) =>
+          UUID_RE.test(String(m?.cascadeId || ''))
+        );
+        if (savedMainsWithCid.length > 0) {
+          const liveInfos = [];
+          for (const ms of readyMains) {
+            try {
+              const info = await ms.client.send('Runtime.evaluate', {
+                expression: `({
+                  cid: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : '',
+                  x: Math.round(window.screenX),
+                  y: Math.round(window.screenY),
+                  width: Math.round(window.outerWidth),
+                  height: Math.round(window.outerHeight),
+                })`,
+                returnByValue: true,
+              });
+              liveInfos.push({ session: ms, val: info?.result?.result?.value || null });
+            } catch {}
           }
-          const item = restore.items[i];
-          const res = await detachConversationFromSession(hostSession, {
-            cascadeId: item.cascadeId,
-            title: item.title,
-            bounds: item.bounds || null,
-            applyPosition: true,
-            silent: true,
-            allowManualFallback: false,
-          });
-          if (!res.ok) {
-            log(`[detached-window] auto-restore stopped at ${i + 1}/${total}: ${res.reason || 'failed'}`);
-            break;
-          }
-          restoredCount += 1;
-          if (i + 1 < restore.items.length) {
-            await new Promise((r) => setTimeout(r, 220));
+          const usedSavedIdx = new Set();
+          for (const { session: ms, val } of liveInfos) {
+            const curCid = String(val?.cid || ms.activeCascadeId || '').trim();
+            if (UUID_RE.test(curCid)) {
+              const hitIdx = savedMainsWithCid.findIndex(
+                (m, idx) => !usedSavedIdx.has(idx) && m.cascadeId.toLowerCase() === curCid.toLowerCase()
+              );
+              if (hitIdx >= 0) usedSavedIdx.add(hitIdx);
+              continue;
+            }
+            let matchIdx = -1;
+            if (val && Number(val.width) >= 200 && Number(val.height) >= 200) {
+              let bestDiff = 61;
+              for (let idx = 0; idx < savedMainsWithCid.length; idx += 1) {
+                if (usedSavedIdx.has(idx)) continue;
+                const b = savedMainsWithCid[idx].bounds;
+                if (!b) continue;
+                const diff =
+                  Math.abs(Math.round(Number(val.x)) - b.x) +
+                  Math.abs(Math.round(Number(val.y)) - b.y) +
+                  Math.abs(Math.round(Number(val.width)) - b.width) +
+                  Math.abs(Math.round(Number(val.height)) - b.height);
+                if (diff < bestDiff) {
+                  bestDiff = diff;
+                  matchIdx = idx;
+                }
+              }
+            }
+            if (matchIdx < 0 && readyMains.length === 1 && savedMainsWithCid.length === 1 && !usedSavedIdx.has(0)) {
+              matchIdx = 0;
+            }
+            if (matchIdx >= 0) {
+              usedSavedIdx.add(matchIdx);
+              const savedItem = savedMainsWithCid[matchIdx];
+              try {
+                await ms.client.send('Runtime.evaluate', {
+                  expression: `window.__aqFallbackOpenConversation ? window.__aqFallbackOpenConversation(${JSON.stringify({ cascadeId: savedItem.cascadeId, keepDetached: true })}) : null`,
+                  returnByValue: false,
+                });
+                ms.activeCascadeId = savedItem.cascadeId;
+                log(`[window-route] restored main conversation ${savedItem.cascadeId}`);
+              } catch {}
+            }
           }
         }
 
+        const total = restore.items.length;
+        let restoredCount = 0;
+        if (total > 0) {
+          await pushWindowActionStatus(hostSession, {
+            status: 'opening',
+            message: `正在自动恢复 ${total} 个独立聊天窗…`,
+          });
+
+          for (let i = 0; i < restore.items.length; i += 1) {
+            if (
+              stopping ||
+              switchInFlight ||
+              batchStore.getRaw().active ||
+              !hostSession.client.isOpen()
+            ) {
+              break;
+            }
+            const item = restore.items[i];
+            const res = await detachConversationFromSession(hostSession, {
+              cascadeId: item.cascadeId,
+              title: item.title,
+              bounds: item.bounds || null,
+              applyPosition: true,
+              silent: true,
+              allowManualFallback: false,
+            });
+            if (!res.ok) {
+              log(`[detached-window] auto-restore stopped at ${i + 1}/${total}: ${res.reason || 'failed'}`);
+              break;
+            }
+            restoredCount += 1;
+            if (i + 1 < restore.items.length) {
+              await new Promise((r) => setTimeout(r, 180));
+            }
+          }
+
+          const pendingAttaches = [...attachingPromises.values()];
+          if (pendingAttaches.length > 0) {
+            await Promise.allSettled(pendingAttaches);
+          }
+
+          const pendingBounds = [...attached.values()]
+            .map((s) => s?.boundsRestorePromise)
+            .filter(Boolean);
+          if (pendingBounds.length > 0) {
+            await Promise.allSettled(pendingBounds);
+          }
+        }
+
+        const focusTarget = restore.focusTarget;
         if (pendingDetachedRestore === restore) {
           pendingDetachedRestore = null;
         }
+
         if (restoredCount > 0 && hostSession.client.isOpen()) {
           await pushWindowActionStatus(hostSession, {
             status: 'opened',
             message: `已自动恢复 ${restoredCount} 个独立聊天窗`,
           });
           log(`[detached-window] auto-restored ${restoredCount}/${total} detached window(s)`);
+        }
+
+        if (
+          focusTarget &&
+          !stopping &&
+          !switchInFlight &&
+          !batchStore.getRaw().active
+        ) {
+          const resolved = await resolveRestoredFocusSession(restore, hostSession);
+          const focusSession = resolved?.session || null;
+          if (focusSession?.client?.isOpen()) {
+            const focusRes = await focusWindowSession(focusSession, {
+              promptIfUntrusted: false,
+              preferNonMain: false,
+              restoreComposerFocus: true,
+              restoreCascadeId: !focusTarget.detached ? focusTarget.cascadeId || '' : '',
+            });
+            log(
+              `[window-focus] restored focus to ${focusTarget.detached ? 'detached' : 'main'} window (${focusRes?.ok ? focusRes.via || 'ok' : focusRes?.reason || 'unverified'})`
+            );
+          }
         }
       } catch (err) {
         log(`[detached-window] auto-restore error: ${err?.message || err}`);
@@ -1822,7 +2273,74 @@ export async function runDaemon({
         modelLabel: msg?.modelLabel,
         error: msg?.error,
       });
+      if (msg?.cascadeId) {
+        keepAliveManager.queuePendingDelete({
+          accountEmail,
+          cascadeId: msg.cascadeId,
+          deleteAfterAt: msg.deleteAfterAt,
+        });
+      }
       await pushKeepAliveToAllSessions(accountEmail);
+      return;
+    }
+    if (type === 'cleanup-done') {
+      const acctKey = accountEmail.trim().toLowerCase();
+      keepAliveManager.removePendingDeletes({
+        accountEmail,
+        cascadeIds: Array.isArray(msg?.cascadeIds) ? msg.cascadeIds : [],
+      });
+      if (acctKey) {
+        if (msg?.hasErrors) {
+          keepAliveCleanupNextAtByAcct.set(acctKey, Date.now() + 60_000);
+        } else {
+          keepAliveCleanupNextAtByAcct.delete(acctKey);
+        }
+      }
+      await pushKeepAliveToAllSessions(accountEmail);
+    }
+  };
+
+  // Single-process scheduler so multi-window Antigravity sessions never race on delayed trajectory cleanup.
+  const keepAliveCleanupNextAtByAcct = new Map();
+  const maybeDispatchKeepAliveCleanup = async () => {
+    if (batchStore.getRaw().active || switchInFlight || externalRestartInFlight) return;
+    let fallbackSession = null;
+    let mainSession = null;
+    for (const s of attached.values()) {
+      if (!s?.hostConfirmed || !s.hydrated || !s.client?.isOpen()) continue;
+      if (!resolveSessionEmail(s)) continue;
+      if (!detachedWindows.isDetachedTarget(s.targetId)) {
+        mainSession = s;
+        break;
+      }
+      if (!fallbackSession) fallbackSession = s;
+    }
+    const targetSession = mainSession || fallbackSession;
+    if (!targetSession) return;
+
+    const email = resolveSessionEmail(targetSession);
+    const acctKey = email.trim().toLowerCase();
+    if (!acctKey) return;
+    const nowMs = Date.now();
+    if (nowMs < (keepAliveCleanupNextAtByAcct.get(acctKey) || 0)) return;
+
+    const pending = keepAliveManager.getState(email)?.pendingDeletes;
+    if (!Array.isArray(pending) || pending.length === 0) return;
+    const maturedCount = pending.reduce((acc, item) => {
+      const afterAt = Number(item?.deleteAfterAt) || 0;
+      return afterAt > 0 && nowMs >= afterAt ? acc + 1 : acc;
+    }, 0);
+    if (maturedCount === 0) return;
+
+    const leaseMs = Math.min(90_000, maturedCount * 6_000 + 20_000);
+    keepAliveCleanupNextAtByAcct.set(acctKey, nowMs + leaseMs);
+    try {
+      await targetSession.client.send('Runtime.evaluate', {
+        expression: 'window.__aqRunKeepAliveCleanup && window.__aqRunKeepAliveCleanup()',
+        returnByValue: false,
+      });
+    } catch {
+      keepAliveCleanupNextAtByAcct.set(acctKey, nowMs + 15_000);
     }
   };
 
@@ -1848,6 +2366,8 @@ export async function runDaemon({
     batchDriverInFlight = true;
     try {
       if (raw.cancelRequested) {
+        batchSavedDetachedItems = [];
+        batchSavedFocusTarget = null;
         batchStore.markCancelled();
         await pushBatchKeepAliveToAllSessions();
         await pushAccountsToAllSessions({ busy: false, status: '已中途停止一键唤醒' });
@@ -1865,6 +2385,8 @@ export async function runDaemon({
           Boolean(raw.items[0]?.isOrigin));
 
       if (alreadyOnOrigin) {
+        batchSavedDetachedItems = [];
+        batchSavedFocusTarget = null;
         const finished = batchStore.markFinished({ skippedReturn: true });
         log(`[batch-keepalive] finished (${finished.phase}): ${finished.statusText} | ${finished.summaryText}`);
         sendSystemNotification({
@@ -1903,9 +2425,21 @@ export async function runDaemon({
         targetAttachTracker.reset();
       }
       const savedDetached = batchSavedDetachedItems;
+      const savedMains = batchSavedMainItems;
+      const savedFocusTarget = batchSavedFocusTarget;
+      const savedMainCount = batchSavedExpectedMainCount;
       batchSavedDetachedItems = [];
-      if (!failedReturnError && savedDetached.length > 0) {
-        scheduleDetachedRestoreAfterRestart(savedDetached, prevIdsBeforeReturn);
+      batchSavedMainItems = [];
+      batchSavedFocusTarget = null;
+      batchSavedExpectedMainCount = 0;
+      if (!failedReturnError && (savedDetached.length > 0 || savedMains.length > 0 || savedFocusTarget)) {
+        schedulePostRestartRestore({
+          items: savedDetached,
+          mainItems: savedMains,
+          focusTarget: savedFocusTarget,
+          expectedMainCount: savedMainCount,
+          prevTargetIds: prevIdsBeforeReturn,
+        });
       }
 
       const finished = batchStore.markFinished({ failedReturnError });
@@ -1936,6 +2470,8 @@ export async function runDaemon({
     const raw = batchStore.getRaw();
     if (!raw.active) return;
     if (raw.cancelRequested) {
+      batchSavedDetachedItems = [];
+      batchSavedFocusTarget = null;
       batchStore.markCancelled();
       await pushBatchKeepAliveToAllSessions();
       await pushAccountsToAllSessions({ busy: false, status: '已中途停止一键唤醒' });
@@ -1986,6 +2522,8 @@ export async function runDaemon({
           item.status = 'cancelled';
           item.detail = '已取消';
         }
+        batchSavedDetachedItems = [];
+        batchSavedFocusTarget = null;
         batchStore.markCancelled();
         await pushBatchKeepAliveToAllSessions();
         await pushAccountsToAllSessions({ busy: false, status: '已中途停止一键唤醒' });
@@ -2017,6 +2555,8 @@ export async function runDaemon({
     const raw = batchStore.getRaw();
     if (!raw.active) return;
     if (raw.cancelRequested) {
+      batchSavedDetachedItems = [];
+      batchSavedFocusTarget = null;
       batchStore.markCancelled();
       await pushBatchKeepAliveToAllSessions();
       await pushAccountsToAllSessions({ busy: false, status: '已中途停止一键唤醒' });
@@ -2069,6 +2609,8 @@ export async function runDaemon({
         await pushBatchKeepAliveToAllSessions();
         return;
       }
+      batchSavedDetachedItems = [];
+      batchSavedFocusTarget = null;
       batchStore.markCancelled();
       await pushBatchKeepAliveToAllSessions();
       await pushAccountsToAllSessions({ busy: false, status: '已中途停止一键唤醒' });
@@ -2103,7 +2645,11 @@ export async function runDaemon({
         return;
       }
 
-      batchSavedDetachedItems = await snapshotOpenDetachedWindows();
+      const snap = await snapshotWindowsBeforeRestart(session);
+      batchSavedDetachedItems = snap.detachedItems;
+      batchSavedMainItems = snap.mainItems;
+      batchSavedFocusTarget = snap.focusTarget;
+      batchSavedExpectedMainCount = snap.expectedMainCount;
       batchStore.start({
         originAccount: plan.originAccount,
         targets: plan.targets,
@@ -2159,6 +2705,17 @@ export async function runDaemon({
             email: item.email,
             quota: msg.quota,
           });
+        } catch {}
+        try {
+          const trackedChanged = usageStatsManager.recordQuotaSnapshot({
+            email: item.email,
+            planName: msg?.profile?.planName || '',
+            quota: msg.quota,
+          });
+          usageStatsManager.flushSync();
+          if (trackedChanged) {
+            void pushQuotaSummaryToAllSessions();
+          }
         } catch {}
       }
       const wokenCount = Number(msg?.wokenCount || 0);
@@ -2319,6 +2876,16 @@ export async function runDaemon({
       void pushKeepAliveToSession(session, activeEmail);
     }
     const type = String(msg?.type || '');
+    if (activeEmail && msg?.quota) {
+      const trackedChanged = usageStatsManager.recordQuotaSnapshot({
+        email: activeEmail,
+        planName: profile?.planName || '',
+        quota: msg.quota,
+      });
+      if (trackedChanged) {
+        void pushQuotaSummaryToAllSessions();
+      }
+    }
 
     try {
       if (type === 'list') {
@@ -2411,7 +2978,12 @@ export async function runDaemon({
       }
       if (type === 'switch') {
         if (switchInFlight || batchStore.getRaw().active) return;
-        const detachedToRestore = await snapshotOpenDetachedWindows();
+        const {
+          detachedItems: detachedToRestore,
+          mainItems: mainToRestore,
+          focusTarget,
+          expectedMainCount,
+        } = await snapshotWindowsBeforeRestart(session);
         const prevTargetIds = new Set(attached.keys());
         pendingDetachedRestore = null;
         switchInFlight = true;
@@ -2446,8 +3018,14 @@ export async function runDaemon({
             busy: false,
             error: String(switchErr?.message || '切换账号失败'),
           });
-        } else if (detachedToRestore.length > 0) {
-          scheduleDetachedRestoreAfterRestart(detachedToRestore, prevTargetIds);
+        } else if (detachedToRestore.length > 0 || mainToRestore.length > 0 || focusTarget) {
+          schedulePostRestartRestore({
+            items: detachedToRestore,
+            mainItems: mainToRestore,
+            focusTarget,
+            expectedMainCount,
+            prevTargetIds,
+          });
         }
       }
     } catch (err) {
@@ -2495,6 +3073,16 @@ export async function runDaemon({
         turnsCache.delete(turnsCache.keys().next().value);
       }
       turnsCache.set(dbPath, { sig, payload: basePayload });
+      const activeEmail = resolveSessionEmail(session);
+      if (activeEmail) {
+        const cycleChanged = usageStatsManager.onConversationUpdated({
+          email: activeEmail,
+          dbPath,
+        });
+        if (cycleChanged) {
+          void pushQuotaSummaryToAllSessions();
+        }
+      }
     }
     const payload = pricingManager.enrichConversationPayload(basePayload);
     const rawTurns = Array.isArray(basePayload.turns) ? basePayload.turns : [];
@@ -2536,151 +3124,179 @@ export async function runDaemon({
     session.lastPushedRawTurns = rawTurns;
   };
 
-  const attachTarget = async (target) => {
-    if (attached.has(target.id) || attachingIds.has(target.id) || !target.webSocketDebuggerUrl) return;
-    if (targetAttachTracker.shouldSkip(target.id)) return;
-    attachingIds.add(target.id);
-    try {
-      let client;
-      try {
-        client = await createCdpClient(target.webSocketDebuggerUrl);
-      } catch {
-        targetAttachTracker.markFailure(target.id);
-        return;
-      }
-
-      const session = {
-        targetId: target.id,
-        client,
-        hostConfirmed: false,
-        activeCascadeId: '',
-        lastPushedKey: '',
-        lastPushedCid: '',
-        lastPushedRateSig: '',
-        lastPushedRawTurns: null,
-        latestThinkingReqId: '',
-        lastThinkingPushSig: '',
-        lastOriginalPushSig: '',
-        lastClientThinking: null,
-        evalScriptId: null,
-        pendingDetach: null,
-        lastDetachedBounds: null,
-        lastDetachedBoundsSig: '',
-        boundsRestoreUntil: 0,
-      };
-      attached.set(target.id, session);
-
-      client.onClose(() => {
-        if (attached.get(target.id) === session) {
-          attached.delete(target.id);
-        }
-        detachedWindows.forgetTarget(target.id);
-        void pushDetachedWindowsToAllSessions();
-      });
-
-      const probeRes = await client.send('Runtime.evaluate', {
-        expression: `({
-          isHost: Boolean(window.__APP_CONFIG__?.productName === 'antigravity' || document.getElementById('antigravity.agentSidePanelInputBox')),
-          readyState: typeof document !== 'undefined' ? document.readyState : '',
-        })`,
-        returnByValue: true,
-      });
-      const probeVal = probeRes?.result?.result?.value;
-      if (probeVal?.isHost !== true) {
-        attached.delete(target.id);
-        targetAttachTracker.markFailure(target.id, {
-          readyState: typeof probeVal?.readyState === 'string' ? probeVal.readyState : '',
-        });
-        client.close();
-        return;
-      }
-      targetAttachTracker.markSuccess(target.id);
-
-      session.hostConfirmed = true;
-
-      const claimedDetach = detachedWindows.consumeForNewTarget(target.id);
-      if (claimedDetach) {
-        session.pendingDetach = {
-          cascadeId: claimedDetach.cascadeId,
-          title: claimedDetach.title,
-        };
-        session.activeCascadeId = claimedDetach.cascadeId;
-        // Kick off lightweight detached styling + native SPA navigation immediately
-        // before transferring the full client bundle.
-        await client.send('Runtime.evaluate', {
-          expression: buildEarlyDetachedBootstrapExpression({
-            cascadeId: claimedDetach.cascadeId,
-            isMac: process.platform === 'darwin',
-          }),
-          returnByValue: false,
-        });
-        const sourceSession = claimedDetach.sourceTargetId ? attached.get(claimedDetach.sourceTargetId) : null;
-        if (sourceSession) {
-          void pushWindowActionStatus(sourceSession, {
-            status: 'opened',
-            requestId: claimedDetach.requestId,
-            message: '已在独立聊天窗中打开',
-          });
-        }
-        if (claimedDetach.bounds) {
-          void applyDetachedWindowBounds(session, claimedDetach.bounds, {
-            applyPosition: claimedDetach.applyPosition !== false,
-          });
-        }
-        void pushDetachedWindowsToAllSessions();
-      }
-
-      await Promise.all([
-        client.send('Runtime.addBinding', { name: '__aqRequestTurns' }),
-        client.send('Runtime.addBinding', { name: '__aqAccountAction' }),
-        client.send('Runtime.addBinding', { name: '__aqUpdateAction' }),
-        client.send('Runtime.addBinding', { name: '__aqGroupAction' }),
-        client.send('Runtime.addBinding', { name: '__aqKeepAliveAction' }),
-        client.send('Runtime.addBinding', { name: '__aqBatchKeepAliveAction' }),
-        client.send('Runtime.addBinding', { name: '__aqUiPrefsAction' }),
-        client.send('Runtime.addBinding', { name: '__aqThinkingAction' }),
-        client.send('Runtime.addBinding', { name: '__aqFileAction' }),
-        client.send('Runtime.addBinding', { name: '__aqWindowAction' }),
-      ]);
-
-      client.onBinding((params) => {
-        if (params?.name === '__aqRequestTurns') {
-          const nextCid = String(params.payload || '').trim();
-          if (UUID_RE.test(nextCid)) {
-            session.activeCascadeId = nextCid;
-            session.lastPushedKey = '';
-            void syncTurnsForSession(session, true);
-          }
-        } else if (params?.name === '__aqAccountAction') {
-          void handleAccountAction(session, params.payload);
-        } else if (params?.name === '__aqUpdateAction') {
-          void handleUpdateAction(params.payload);
-        } else if (params?.name === '__aqGroupAction') {
-          void handleGroupAction(session, params.payload);
-        } else if (params?.name === '__aqKeepAliveAction') {
-          void handleKeepAliveAction(session, params.payload);
-        } else if (params?.name === '__aqBatchKeepAliveAction') {
-          void handleBatchKeepAliveAction(session, params.payload);
-        } else if (params?.name === '__aqUiPrefsAction') {
-          void handleUiPrefsAction(session, params.payload);
-        } else if (params?.name === '__aqThinkingAction') {
-          void handleThinkingAction(session, params.payload);
-        } else if (params?.name === '__aqFileAction') {
-          void handleFileAction(session, params.payload);
-        } else if (params?.name === '__aqWindowAction') {
-          void handleWindowAction(session, params.payload);
-        }
-      });
-
-      await client.send('Runtime.evaluate', { expression: script, returnByValue: false });
-      const [docRes] = await Promise.all([
-        client.send('Page.addScriptToEvaluateOnNewDocument', { source: script }),
-        hydrateSession(session),
-      ]);
-      session.evalScriptId = docRes?.result?.identifier || null;
-    } finally {
-      attachingIds.delete(target.id);
+  const attachTarget = (target, { bypassBackoff = false } = {}) => {
+    if (attached.has(target.id) || attachingIds.has(target.id) || !target.webSocketDebuggerUrl) {
+      return Promise.resolve();
     }
+    if (!bypassBackoff && targetAttachTracker.shouldSkip(target.id)) {
+      return Promise.resolve();
+    }
+    attachingIds.add(target.id);
+    const runAttach = (async () => {
+      try {
+        let client;
+        try {
+          client = await createCdpClient(target.webSocketDebuggerUrl);
+        } catch {
+          if (!bypassBackoff) {
+            targetAttachTracker.markFailure(target.id);
+          }
+          return;
+        }
+
+        const session = {
+          targetId: target.id,
+          client,
+          hostConfirmed: false,
+          hydrated: false,
+          activeCascadeId: '',
+          lastPushedKey: '',
+          lastPushedCid: '',
+          lastPushedRateSig: '',
+          lastPushedRawTurns: null,
+          latestThinkingReqId: '',
+          lastThinkingPushSig: '',
+          lastOriginalPushSig: '',
+          lastClientThinking: null,
+          evalScriptId: null,
+          pendingDetach: null,
+          lastDetachedBounds: null,
+          lastDetachedBoundsSig: '',
+          boundsRestoreUntil: 0,
+        };
+        attached.set(target.id, session);
+
+        client.onClose(() => {
+          if (attached.get(target.id) === session) {
+            attached.delete(target.id);
+          }
+          detachedWindows.forgetTarget(target.id);
+          void pushDetachedWindowsToAllSessions();
+        });
+
+        const probeRes = await client.send('Runtime.evaluate', {
+          expression: `({
+            isHost: Boolean(window.__APP_CONFIG__?.productName === 'antigravity' || document.getElementById('antigravity.agentSidePanelInputBox')),
+            readyState: typeof document !== 'undefined' ? document.readyState : '',
+          })`,
+          returnByValue: true,
+        });
+        const probeVal = probeRes?.result?.result?.value;
+        if (probeVal?.isHost !== true) {
+          attached.delete(target.id);
+          if (!bypassBackoff) {
+            targetAttachTracker.markFailure(target.id, {
+              readyState: typeof probeVal?.readyState === 'string' ? probeVal.readyState : '',
+            });
+          }
+          client.close();
+          return;
+        }
+        targetAttachTracker.markSuccess(target.id);
+
+        session.hostConfirmed = true;
+
+        const claimedDetach = detachedWindows.consumeForNewTarget(target.id);
+        let deferredBounds = null;
+        if (claimedDetach) {
+          session.pendingDetach = {
+            cascadeId: claimedDetach.cascadeId,
+            title: claimedDetach.title,
+          };
+          session.activeCascadeId = claimedDetach.cascadeId;
+          // Kick off lightweight detached styling + native SPA navigation immediately
+          // before transferring the full client bundle.
+          await client.send('Runtime.evaluate', {
+            expression: buildEarlyDetachedBootstrapExpression({
+              cascadeId: claimedDetach.cascadeId,
+              isMac: process.platform === 'darwin',
+            }),
+            returnByValue: false,
+          });
+          const sourceSession = claimedDetach.sourceTargetId ? attached.get(claimedDetach.sourceTargetId) : null;
+          if (sourceSession) {
+            void pushWindowActionStatus(sourceSession, {
+              status: 'opened',
+              requestId: claimedDetach.requestId,
+              message: '已在独立聊天窗中打开',
+            });
+          }
+          if (claimedDetach.bounds) {
+            deferredBounds = {
+              bounds: claimedDetach.bounds,
+              applyPosition: claimedDetach.applyPosition !== false,
+            };
+          }
+          void pushDetachedWindowsToAllSessions();
+        }
+
+        await Promise.all([
+          client.send('Runtime.addBinding', { name: '__aqRequestTurns' }),
+          client.send('Runtime.addBinding', { name: '__aqAccountAction' }),
+          client.send('Runtime.addBinding', { name: '__aqUpdateAction' }),
+          client.send('Runtime.addBinding', { name: '__aqGroupAction' }),
+          client.send('Runtime.addBinding', { name: '__aqKeepAliveAction' }),
+          client.send('Runtime.addBinding', { name: '__aqBatchKeepAliveAction' }),
+          client.send('Runtime.addBinding', { name: '__aqUiPrefsAction' }),
+          client.send('Runtime.addBinding', { name: '__aqThinkingAction' }),
+          client.send('Runtime.addBinding', { name: '__aqFileAction' }),
+          client.send('Runtime.addBinding', { name: '__aqWindowAction' }),
+          client.send('Runtime.addBinding', { name: '__aqUsageStatsAction' }),
+        ]);
+
+        client.onBinding((params) => {
+          if (params?.name === '__aqRequestTurns') {
+            const nextCid = String(params.payload || '').trim();
+            if (UUID_RE.test(nextCid)) {
+              session.activeCascadeId = nextCid;
+              session.lastPushedKey = '';
+              void syncTurnsForSession(session, true);
+            }
+          } else if (params?.name === '__aqAccountAction') {
+            void handleAccountAction(session, params.payload);
+          } else if (params?.name === '__aqUpdateAction') {
+            void handleUpdateAction(params.payload);
+          } else if (params?.name === '__aqGroupAction') {
+            void handleGroupAction(session, params.payload);
+          } else if (params?.name === '__aqKeepAliveAction') {
+            void handleKeepAliveAction(session, params.payload);
+          } else if (params?.name === '__aqBatchKeepAliveAction') {
+            void handleBatchKeepAliveAction(session, params.payload);
+          } else if (params?.name === '__aqUiPrefsAction') {
+            void handleUiPrefsAction(session, params.payload);
+          } else if (params?.name === '__aqThinkingAction') {
+            void handleThinkingAction(session, params.payload);
+          } else if (params?.name === '__aqFileAction') {
+            void handleFileAction(session, params.payload);
+          } else if (params?.name === '__aqWindowAction') {
+            void handleWindowAction(session, params.payload);
+          } else if (params?.name === '__aqUsageStatsAction') {
+            void handleUsageStatsAction(session, params.payload);
+          }
+        });
+
+        await client.send('Runtime.evaluate', { expression: script, returnByValue: false });
+        if (deferredBounds) {
+          session.boundsRestorePromise = applyDetachedWindowBounds(session, deferredBounds.bounds, {
+            applyPosition: deferredBounds.applyPosition,
+          }).finally(() => {
+            session.boundsRestorePromise = null;
+          });
+        }
+        await hydrateSession(session);
+        if (client.isOpen()) {
+          const docRes = await client.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+          session.evalScriptId = docRes?.result?.identifier || null;
+        }
+      } finally {
+        attachingIds.delete(target.id);
+        if (attachingPromises.get(target.id) === runAttach) {
+          attachingPromises.delete(target.id);
+        }
+      }
+    })();
+    attachingPromises.set(target.id, runAttach);
+    return runAttach;
   };
 
   const hydrateSession = async (session) => {
@@ -2707,11 +3323,13 @@ export async function runDaemon({
       pushBatchKeepAliveToSession(session),
       pushUpdateToSession(session),
       pushDetachedWindowsToSession(session),
+      pushQuotaSummaryToSession(session),
     ]);
     await session.client.send('Runtime.evaluate', {
       expression: 'window.__aqHydrated = true;',
       returnByValue: false,
     });
+    session.hydrated = true;
   };
 
   let tickPromise = null;
@@ -2793,6 +3411,7 @@ export async function runDaemon({
     );
     await pushDetachedWindowsToAllSessions();
     await checkBatchKeepAliveTimeouts();
+    await maybeDispatchKeepAliveCleanup();
     maybeRunPendingDetachedRestore();
     return { liveCount: liveIds.size, attachedCount: attached.size };
   };
@@ -2822,6 +3441,9 @@ export async function runDaemon({
     } catch {}
     try {
       unsubscribePricing?.();
+    } catch {}
+    try {
+      usageStatsManager.flushSync();
     } catch {}
     for (const session of attached.values()) session.client.close();
     attached.clear();

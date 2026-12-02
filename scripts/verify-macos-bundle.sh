@@ -27,7 +27,7 @@ if [[ -n "${expected_identity}" && "${expected_identity}" != "-" ]]; then
     echo "::error::Designated requirement is tied to cdhash instead of stable certificate root."
     exit 1
   fi
-  if ! grep -Fq 'identifier "com.zzw6776.antigravity-quota-injector"' <<< "${designated_requirement}"; then
+  if ! grep -Fq 'identifier "com.git-blame-cat.antigravity-quota-injector"' <<< "${designated_requirement}"; then
     echo "::error::Designated requirement missing bundle identifier."
     exit 1
   fi

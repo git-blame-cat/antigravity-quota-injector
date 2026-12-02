@@ -140,6 +140,15 @@ export function sanitizeQuotaColorThemePref(raw) {
   return VALID_QUOTA_COLOR_THEMES.has(clean) ? clean : DEFAULT_QUOTA_COLOR_THEME;
 }
 
+export function sanitizeCompatStatePref(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { lastOkHostVersion: '', dismissedSig: '' };
+  }
+  const lastOkHostVersion = String(raw.lastOkHostVersion || '').trim().slice(0, 64);
+  const dismissedSig = String(raw.dismissedSig || '').trim().slice(0, 160);
+  return { lastOkHostVersion, dismissedSig };
+}
+
 function atomicWriteJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
@@ -188,12 +197,15 @@ function buildStoreObject({
   fileOpenDefault = 'builtin',
   quotaColorTheme = DEFAULT_QUOTA_COLOR_THEME,
   detachedWindowBounds = null,
+  compatState = null,
 }) {
   const cleanThinking = sanitizeThinkingSourcePref(thinkingSource);
   const cleanFileOpen = sanitizeFileOpenDefaultPref(fileOpenDefault);
   const cleanQuotaTheme = sanitizeQuotaColorThemePref(quotaColorTheme);
   const cleanBounds = sanitizeDetachedWindowBoundsStore(detachedWindowBounds);
   const hasBounds = Boolean(cleanBounds.last || Object.keys(cleanBounds.byCid).length > 0);
+  const cleanCompat = sanitizeCompatStatePref(compatState);
+  const hasCompat = Boolean(cleanCompat.lastOkHostVersion || cleanCompat.dismissedSig);
   return {
     version: STORE_VERSION,
     ...conv,
@@ -202,6 +214,7 @@ function buildStoreObject({
     ...(cleanFileOpen !== 'builtin' ? { fileOpenDefault: cleanFileOpen } : {}),
     ...(cleanQuotaTheme !== DEFAULT_QUOTA_COLOR_THEME ? { quotaColorTheme: cleanQuotaTheme } : {}),
     ...(hasBounds ? { detachedWindowBounds: cleanBounds } : {}),
+    ...(hasCompat ? { compatState: cleanCompat } : {}),
   };
 }
 
@@ -226,6 +239,7 @@ export function readUiPrefsStore(filePath) {
       fileOpenDefault: parsed.fileOpenDefault,
       quotaColorTheme: parsed.quotaColorTheme,
       detachedWindowBounds: parsed.detachedWindowBounds,
+      compatState: parsed.compatState,
     });
   } catch {
     return emptyStore();
@@ -245,6 +259,7 @@ export function updateConversationWidthPref(filePath, { mode, width } = {}) {
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);
@@ -264,6 +279,7 @@ export function updateThinkingSourcePref(filePath, source) {
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);
@@ -283,6 +299,7 @@ export function updateShowCollapsedGroupCountPref(filePath, show) {
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);
@@ -302,6 +319,7 @@ export function updateFileOpenDefaultPref(filePath, target) {
     fileOpenDefault: target,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);
@@ -321,6 +339,7 @@ export function updateQuotaColorThemePref(filePath, theme) {
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: theme,
     detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);
@@ -362,6 +381,38 @@ export function updateDetachedWindowBoundsPref(filePath, { cascadeId = '', bound
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: { last: cleanBounds, byCid: nextByCid },
+    compatState: current.compatState,
+  });
+  if (filePath) {
+    atomicWriteJson(filePath, next);
+  }
+  return next;
+}
+
+/**
+ * 记录最近一次自检通过的官方宿主客户端版本及已确认忽略的告警签名。
+ */
+export function updateCompatStatePref(filePath, { lastOkHostVersion, dismissedSig } = {}) {
+  const current = readUiPrefsStore(filePath);
+  const prev = sanitizeCompatStatePref(current.compatState);
+  const merged = sanitizeCompatStatePref({
+    lastOkHostVersion: lastOkHostVersion !== undefined ? lastOkHostVersion : prev.lastOkHostVersion,
+    dismissedSig: dismissedSig !== undefined ? dismissedSig : prev.dismissedSig,
+  });
+  if (
+    merged.lastOkHostVersion === prev.lastOkHostVersion &&
+    merged.dismissedSig === prev.dismissedSig
+  ) {
+    return current;
+  }
+  const next = buildStoreObject({
+    conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
+    thinkingSource: current.thinkingTranslateSource,
+    showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    fileOpenDefault: current.fileOpenDefault,
+    quotaColorTheme: current.quotaColorTheme,
+    detachedWindowBounds: current.detachedWindowBounds,
+    compatState: merged,
   });
   if (filePath) {
     atomicWriteJson(filePath, next);

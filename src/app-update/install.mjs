@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const MACOS_BUNDLE_ID = 'com.zzw6776.antigravity-quota-injector';
+export const MACOS_BUNDLE_ID = 'com.git-blame-cat.antigravity-quota-injector';
 
 export function cleanUpdateEnvironment(environment = process.env) {
   return Object.fromEntries(

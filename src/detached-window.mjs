@@ -203,9 +203,14 @@ export function buildEarlyDetachedBootstrapExpression({
       }
       const cid = ${JSON.stringify(safeCid)};
       if (cid) {
-        const rootEl = document.getElementById('root') || document.body?.firstElementChild;
-        const fk = rootEl && Object.keys(rootEl).find((k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
-        if (fk) {
+        const cidLower = cid.toLowerCase();
+        const tryEarlyNavigate = () => {
+          if (typeof window.__aqApplyDetachedWindow === 'function') return true;
+          const pathNow = String(window.location?.pathname || '').toLowerCase();
+          if (pathNow === '/c/' + cidLower) return true;
+          const rootEl = document.getElementById('root') || document.body?.firstElementChild;
+          const fk = rootEl && Object.keys(rootEl).find((k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
+          if (!fk) return false;
           const stack = [{ node: rootEl[fk], depth: 0 }];
           let visited = 0;
           while (stack.length > 0 && visited < 80) {
@@ -217,11 +222,21 @@ export function buildEarlyDetachedBootstrapExpression({
             const cand = mp && typeof mp === 'object' ? (mp.router || mp.value) : null;
             if (cand && typeof cand.navigate === 'function' && cand.history && cand.routeTree) {
               void cand.navigate({ to: '/c/$cascadeId', params: { cascadeId: cid } });
-              break;
+              return true;
             }
             if (node.sibling) stack.push({ node: node.sibling, depth: cur.depth });
             if (node.child && cur.depth < 24) stack.push({ node: node.child, depth: cur.depth + 1 });
           }
+          return false;
+        };
+        if (!tryEarlyNavigate()) {
+          let tries = 0;
+          const poll = () => {
+            tries += 1;
+            if (tryEarlyNavigate() || tries >= 35) return;
+            setTimeout(poll, 30);
+          };
+          setTimeout(poll, 30);
         }
       }
     } catch {}
@@ -230,6 +245,8 @@ export function buildEarlyDetachedBootstrapExpression({
 
 export function raiseAntigravityWindowByTitle({
   title = '',
+  curBounds = null,
+  preferNonMain = true,
   channel = 'stable',
   platform = process.platform,
   promptIfUntrusted = false,
@@ -237,13 +254,31 @@ export function raiseAntigravityWindowByTitle({
   execFileFn = execFile,
 } = {}) {
   const exactTitle = String(title || '').trim();
-  if (!exactTitle) {
+  const isGenericTitle = !exactTitle || /^Antigravity(?:\s*-\s*Insiders)?$/i.test(exactTitle);
+  const curJson =
+    curBounds &&
+    Number.isFinite(Number(curBounds.x)) &&
+    Number.isFinite(Number(curBounds.y)) &&
+    Number.isFinite(Number(curBounds.width)) &&
+    Number.isFinite(Number(curBounds.height)) &&
+    Number(curBounds.width) >= 200 &&
+    Number(curBounds.height) >= 200
+      ? JSON.stringify({
+          x: Math.round(Number(curBounds.x)),
+          y: Math.round(Number(curBounds.y)),
+          w: Math.round(Number(curBounds.width)),
+          h: Math.round(Number(curBounds.height)),
+        })
+      : '';
+  if (!exactTitle && !curJson) {
     return Promise.resolve({ ok: false, reason: 'empty-title' });
   }
-  if (/^Antigravity(?:\s*-\s*Insiders)?$/i.test(exactTitle)) {
+  if (isGenericTitle && !curJson) {
     return Promise.resolve({ ok: false, reason: 'generic-title' });
   }
-  const shortTitle = exactTitle.replace(/\s*-\s*Antigravity(?:\s*-\s*Insiders)?$/i, '').trim();
+  const shortTitle = isGenericTitle
+    ? ''
+    : exactTitle.replace(/\s*-\s*Antigravity(?:\s*-\s*Insiders)?$/i, '').trim();
   if (process.env.NODE_TEST_CONTEXT) {
     return Promise.resolve({ ok: false, reason: 'test-context' });
   }
@@ -262,6 +297,8 @@ function run(argv) {
   const shortTitle = String(argv[3] || "");
   const wantPrompt = String(argv[4] || "") === "1";
   const preferMenu = String(argv[5] || "") === "1";
+  const cur = argv[6] ? JSON.parse(String(argv[6])) : null;
+  const preferNonMain = String(argv[7] || "1") !== "0";
 
   const opts = $.NSDictionary.dictionaryWithObjectForKey($(wantPrompt), $("AXTrustedCheckOptionPrompt"));
   if (!$.AXIsProcessTrustedWithOptions(opts)) {
@@ -283,11 +320,29 @@ function run(argv) {
   }
   if (running.length === 0) return "no-process";
 
+  const getAxPoint = (win) => {
+    const ref = Ref();
+    if ($.AXUIElementCopyAttributeValue(win, $("AXPosition"), ref) !== 0) return null;
+    const outBuf = $.NSMutableData.dataWithLength(16);
+    if (!$.AXValueGetValue(ObjC.castRefToObject(ref[0]), 1, outBuf.mutableBytes)) return null;
+    const pt = $.NSValue.valueWithBytesObjCType(outBuf.bytes, "{CGPoint=dd}").pointValue;
+    return { x: pt.x, y: pt.y };
+  };
+  const getAxSize = (win) => {
+    const ref = Ref();
+    if ($.AXUIElementCopyAttributeValue(win, $("AXSize"), ref) !== 0) return null;
+    const outBuf = $.NSMutableData.dataWithLength(16);
+    if (!$.AXValueGetValue(ObjC.castRefToObject(ref[0]), 2, outBuf.mutableBytes)) return null;
+    const sz = $.NSValue.valueWithBytesObjCType(outBuf.bytes, "{CGSize=dd}").sizeValue;
+    return { w: sz.width, h: sz.height };
+  };
+
   const norm = (s) => String(s || "").trim().replace(/(?:\\.\\.\\.|…)+$/g, "").trim();
   const exactNorm = norm(exactTitle).toLowerCase();
   const shortNorm = norm(shortTitle).toLowerCase();
 
   const scoreTitle = (rawTitle) => {
+    if (!shortNorm) return 0;
     const wNorm = norm(rawTitle).toLowerCase();
     if (!wNorm) return 0;
     if (exactNorm && wNorm === exactNorm) return 100;
@@ -300,6 +355,7 @@ function run(argv) {
   };
 
   const raiseViaWindowMenu = () => {
+    if (!shortNorm) return false;
     let bestItem = null;
     let bestApp = null;
     let bestScore = -1;
@@ -359,7 +415,8 @@ function run(argv) {
               isMarked = Boolean(String(ObjC.unwrap(ObjC.castRefToObject(mkRef[0])) || "").trim());
             }
           } catch {}
-          const finalScore = matchScore + (isMarked ? 0 : 10);
+          const markBonus = preferNonMain ? (isMarked ? 0 : 10) : (isMarked ? 10 : 0);
+          const finalScore = matchScore + markBonus;
           if (finalScore > bestScore) {
             bestScore = finalScore;
             bestItem = item;
@@ -371,6 +428,10 @@ function run(argv) {
 
     if (!bestItem || !bestApp) return false;
     $.AXUIElementPerformAction(bestItem, $("AXPress"));
+    try {
+      const axBestApp = $.AXUIElementCreateApplication(bestApp.processIdentifier);
+      $.AXUIElementSetAttributeValue(axBestApp, $("AXFrontmost"), $(true));
+    } catch {}
     bestApp.activateWithOptions(3);
     return true;
   };
@@ -395,10 +456,28 @@ function run(argv) {
 
     for (let j = 0; j < wins.count; j++) {
       const w = wins.objectAtIndex(j);
-      const tRef = Ref();
-      if ($.AXUIElementCopyAttributeValue(w, $("AXTitle"), tRef) !== 0) continue;
-      const rawTitle = String(ObjC.unwrap(ObjC.castRefToObject(tRef[0])) || "");
-      const matchScore = scoreTitle(rawTitle);
+      let matchScore = 0;
+      if (cur) {
+        const pos = getAxPoint(w);
+        const sz = getAxSize(w);
+        if (
+          pos && sz &&
+          Math.abs(pos.x - cur.x) <= 12 &&
+          Math.abs(pos.y - cur.y) <= 12 &&
+          Math.abs(sz.w - cur.w) <= 12 &&
+          Math.abs(sz.h - cur.h) <= 12
+        ) {
+          matchScore = 1000;
+        }
+      }
+      if (shortNorm) {
+        const tRef = Ref();
+        if ($.AXUIElementCopyAttributeValue(w, $("AXTitle"), tRef) === 0) {
+          const rawTitle = String(ObjC.unwrap(ObjC.castRefToObject(tRef[0])) || "");
+          const tScore = scoreTitle(rawTitle);
+          if (tScore > 0) matchScore += tScore;
+        }
+      }
       if (matchScore <= 0) continue;
 
       let isMain = false;
@@ -415,7 +494,8 @@ function run(argv) {
           isFullScreen = Boolean(ObjC.unwrap(ObjC.castRefToObject(fsRef[0])));
         }
       } catch {}
-      const finalScore = matchScore + (isMain ? 0 : 10);
+      const mainBonus = preferNonMain ? (isMain ? 0 : 10) : (isMain ? 10 : 0);
+      const finalScore = matchScore + mainBonus;
       if (finalScore > bestScore) {
         bestScore = finalScore;
         bestWin = w;
@@ -432,6 +512,19 @@ function run(argv) {
     if (!bestWin || !bestApp) return "not-found";
   }
 
+  const verifyFocused = (win, app) => {
+    try {
+      if (!app || !app.active) return false;
+      const axApp = $.AXUIElementCreateApplication(app.processIdentifier);
+      const fwRef = Ref();
+      if ($.AXUIElementCopyAttributeValue(axApp, $("AXFocusedWindow"), fwRef) !== 0) return false;
+      const fw = ObjC.castRefToObject(fwRef[0]);
+      return Boolean(fw && $.CFEqual(fw, win));
+    } catch {
+      return false;
+    }
+  };
+
   try {
     const minRef = Ref();
     if ($.AXUIElementCopyAttributeValue(bestWin, $("AXMinimized"), minRef) === 0) {
@@ -442,7 +535,15 @@ function run(argv) {
   } catch {}
   $.AXUIElementPerformAction(bestWin, $("AXRaise"));
   $.AXUIElementSetAttributeValue(bestWin, $("AXMain"), $(true));
+  try {
+    $.AXUIElementSetAttributeValue(bestWin, $("AXFocused"), $(true));
+    const axBestApp = $.AXUIElementCreateApplication(bestApp.processIdentifier);
+    $.AXUIElementSetAttributeValue(axBestApp, $("AXFrontmost"), $(true));
+  } catch {}
   bestApp.activateWithOptions(3);
+  if (!verifyFocused(bestWin, bestApp) && raiseViaWindowMenu()) {
+    return "raised-menu";
+  }
   return "raised";
 }
 `;
@@ -462,6 +563,8 @@ function run(argv) {
             shortTitle,
             promptIfUntrusted ? '1' : '0',
             preferWindowMenu ? '1' : '0',
+            curJson,
+            preferNonMain ? '1' : '0',
           ],
           { timeout: 2500 },
           (err, stdout, stderr) => {
@@ -498,8 +601,10 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class AqWinFocus {
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
@@ -516,10 +621,10 @@ public static class AqWinFocus {
     }
     return t.ToLowerInvariant();
   }
-  public static bool RaiseByTitle(string exactTitle, string shortTitle) {
+  public static bool RaiseByTitle(string exactTitle, string shortTitle, int hasCur, int curX, int curY, int curW, int curH, int preferNonMain) {
     string exactNorm = Norm(exactTitle);
     string shortNorm = Norm(shortTitle);
-    if (string.IsNullOrEmpty(exactNorm) && string.IsNullOrEmpty(shortNorm)) return false;
+    if (hasCur == 0 && string.IsNullOrEmpty(exactNorm) && string.IsNullOrEmpty(shortNorm)) return false;
     IntPtr fg = GetForegroundWindow();
     IntPtr bestWin = IntPtr.Zero;
     int bestScore = -1;
@@ -531,27 +636,35 @@ public static class AqWinFocus {
         var proc = Process.GetProcessById((int)pid);
         if (!proc.ProcessName.StartsWith("Antigravity", StringComparison.OrdinalIgnoreCase)) return true;
       } catch { return true; }
-      var sb = new StringBuilder(512);
-      int len = GetWindowText(hWnd, sb, sb.Capacity);
-      if (len <= 0) return true;
-      string wNorm = Norm(sb.ToString());
-      if (string.IsNullOrEmpty(wNorm)) return true;
       int matchScore = 0;
-      if (!string.IsNullOrEmpty(exactNorm) && wNorm == exactNorm) {
-        matchScore = 100;
-      } else if (!string.IsNullOrEmpty(shortNorm) && wNorm == shortNorm) {
-        matchScore = 90;
-      } else if (wNorm.Length >= 4 && !string.IsNullOrEmpty(exactNorm) && exactNorm.StartsWith(wNorm, StringComparison.Ordinal)) {
-        matchScore = 80;
-      } else if (wNorm.Length >= 4 && !string.IsNullOrEmpty(shortNorm) && shortNorm.StartsWith(wNorm, StringComparison.Ordinal)) {
-        matchScore = 75;
-      } else if (!string.IsNullOrEmpty(shortNorm) && wNorm.StartsWith(shortNorm, StringComparison.Ordinal)) {
-        matchScore = 70;
-      } else if (!string.IsNullOrEmpty(shortNorm) && wNorm.IndexOf(shortNorm, StringComparison.Ordinal) >= 0) {
-        matchScore = 60;
+      RECT r;
+      if (hasCur != 0 && GetWindowRect(hWnd, out r)) {
+        int rw = r.Right - r.Left;
+        int rh = r.Bottom - r.Top;
+        if (Math.Abs(r.Left - curX) <= 20 && Math.Abs(r.Top - curY) <= 20 && Math.Abs(rw - curW) <= 24 && Math.Abs(rh - curH) <= 24) {
+          matchScore = 1000;
+        }
+      }
+      if (!string.IsNullOrEmpty(shortNorm)) {
+        var sb = new StringBuilder(512);
+        int len = GetWindowText(hWnd, sb, sb.Capacity);
+        if (len > 0) {
+          string wNorm = Norm(sb.ToString());
+          if (!string.IsNullOrEmpty(wNorm)) {
+            int tScore = 0;
+            if (!string.IsNullOrEmpty(exactNorm) && wNorm == exactNorm) tScore = 100;
+            else if (wNorm == shortNorm) tScore = 90;
+            else if (wNorm.Length >= 4 && !string.IsNullOrEmpty(exactNorm) && exactNorm.StartsWith(wNorm, StringComparison.Ordinal)) tScore = 80;
+            else if (wNorm.Length >= 4 && shortNorm.StartsWith(wNorm, StringComparison.Ordinal)) tScore = 75;
+            else if (wNorm.StartsWith(shortNorm, StringComparison.Ordinal)) tScore = 70;
+            else if (wNorm.IndexOf(shortNorm, StringComparison.Ordinal) >= 0) tScore = 60;
+            matchScore += tScore;
+          }
+        }
       }
       if (matchScore <= 0) return true;
-      int finalScore = matchScore + (hWnd == fg ? 0 : 10);
+      int fgBonus = preferNonMain != 0 ? (hWnd == fg ? 0 : 10) : (hWnd == fg ? 10 : 0);
+      int finalScore = matchScore + fgBonus;
       if (finalScore > bestScore) {
         bestScore = finalScore;
         bestWin = hWnd;
@@ -574,7 +687,14 @@ public static class AqWinFocus {
   }
 }
 "@
-if ([AqWinFocus]::RaiseByTitle($env:AQ_EXACT_TITLE, $env:AQ_SHORT_TITLE)) { Write-Output "raised" } else { Write-Output "not-found" }
+$cur = if ($env:AQ_CUR_BOUNDS) { $env:AQ_CUR_BOUNDS | ConvertFrom-Json } else { $null }
+$hasCur = if ($cur) { 1 } else { 0 }
+$cx = if ($cur) { [int]$cur.x } else { 0 }
+$cy = if ($cur) { [int]$cur.y } else { 0 }
+$cw = if ($cur) { [int]$cur.w } else { 0 }
+$ch = if ($cur) { [int]$cur.h } else { 0 }
+$pnm = if ($env:AQ_PREFER_NON_MAIN -eq "0") { 0 } else { 1 }
+if ([AqWinFocus]::RaiseByTitle($env:AQ_EXACT_TITLE, $env:AQ_SHORT_TITLE, $hasCur, $cx, $cy, $cw, $ch, $pnm)) { Write-Output "raised" } else { Write-Output "not-found" }
 `;
     return new Promise((resolve) => {
       try {
@@ -597,6 +717,8 @@ if ([AqWinFocus]::RaiseByTitle($env:AQ_EXACT_TITLE, $env:AQ_SHORT_TITLE)) { Writ
               ...process.env,
               AQ_EXACT_TITLE: exactTitle,
               AQ_SHORT_TITLE: shortTitle,
+              AQ_CUR_BOUNDS: curJson,
+              AQ_PREFER_NON_MAIN: preferNonMain ? '1' : '0',
             },
           },
           (err, stdout) => {
@@ -847,7 +969,10 @@ function run(argv) {
   if (canMove) {
     const p1 = setAxPoint(bestWin, target.x, target.y);
     const s1 = setAxSize(bestWin, finalW, finalH);
-    const p2 = setAxPoint(bestWin, target.x, target.y);
+    const afterPos = getAxPoint(bestWin);
+    const needsP2 =
+      !afterPos || Math.abs(afterPos.x - target.x) > 4 || Math.abs(afterPos.y - target.y) > 4;
+    const p2 = needsP2 ? setAxPoint(bestWin, target.x, target.y) : true;
     ok = p1 || s1 || p2;
   } else {
     ok = setAxSize(bestWin, finalW, finalH);

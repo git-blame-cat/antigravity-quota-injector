@@ -933,3 +933,72 @@ export function getWindowsAppEntryStatus({
     nodePathConfigured,
   };
 }
+
+export function readAntigravityHostVersion({
+  exePath = '',
+  channel = 'stable',
+  platform = process.platform,
+  stateDir = '',
+  existsSyncFn = fs.existsSync,
+  readFileSyncFn = fs.readFileSync,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  try {
+    const resolved =
+      exePath || resolveAntigravityExecutable({ channel, platform, stateDir, existsSyncFn, readFileSyncFn }).exePath;
+    if (!resolved) return '';
+
+    if (platform === 'darwin') {
+      const appIdx = resolved.indexOf('.app');
+      const bundleRoot = appIdx !== -1 ? resolved.slice(0, appIdx + 4) : resolved;
+      const plistPath = path.posix.join(bundleRoot, 'Contents', 'Info.plist');
+      if (existsSyncFn(plistPath)) {
+        try {
+          const raw = readFileSyncFn(plistPath, 'utf8');
+          if (raw.includes('CFBundleShortVersionString')) {
+            const m = raw.match(
+              /<key>\s*CFBundleShortVersionString\s*<\/key>\s*<string>\s*([^<\s]+)\s*<\/string>/
+            );
+            if (m?.[1]) return m[1].trim();
+          }
+        } catch {}
+        try {
+          const out = execFileSyncFn(
+            '/usr/bin/plutil',
+            ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath],
+            { encoding: 'utf8', timeout: 1200, stdio: ['ignore', 'pipe', 'pipe'] }
+          );
+          const v = String(out || '').trim();
+          if (v) return v;
+        } catch {}
+      }
+      return '';
+    }
+
+    const baseDir = path.dirname(resolved);
+    const jsonCandidates = [
+      path.join(baseDir, 'resources', 'app', 'product.json'),
+      path.join(baseDir, 'resources', 'app', 'package.json'),
+    ];
+    for (const candidate of jsonCandidates) {
+      if (!existsSyncFn(candidate)) continue;
+      try {
+        const parsed = JSON.parse(readFileSyncFn(candidate, 'utf8'));
+        const ver = String(parsed?.ideVersion || parsed?.productVersion || parsed?.version || '').trim();
+        if (ver) return ver;
+      } catch {}
+    }
+    if (platform === 'win32') {
+      const safeExe = escapePowerShellSingleQuoted(resolved);
+      const ps = `(Get-Item -LiteralPath '${safeExe}').VersionInfo.ProductVersion`;
+      const out = execFileSyncFn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShellCommand(ps)],
+        { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+      );
+      const ver = String(out || '').trim();
+      if (ver) return ver;
+    }
+  } catch {}
+  return '';
+}

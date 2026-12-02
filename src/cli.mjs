@@ -13,6 +13,7 @@ import {
   isAntigravityProcessRunning,
   isNodeVersionSupported,
   isQuotaInjectorDaemonPid,
+  readAntigravityHostVersion,
   resolveAntigravityExecutable,
   showWindowsNotice,
   uninstallWindowsAppEntry,
@@ -80,6 +81,7 @@ const {
 const { getAccountSwitchSupport } = await import('./accounts.mjs');
 const { getDefaultLogPath } = await import('./file-logger.mjs');
 const { runLauncher } = await import('./launcher.mjs');
+const { checkConversationDbCompatibility } = await import('./proto-metrics.mjs');
 const { readSingleInstanceStatus } = await import('./single-instance.mjs');
 
 async function cmdDoctor() {
@@ -101,7 +103,13 @@ async function cmdDoctor() {
   }
   const extraExeNames = userCfg.antigravityExe ? [path.win32.basename(userCfg.antigravityExe)] : [];
   const resolvedExe = resolveAntigravityExecutable({ channel: 'stable', stateDir: paths.stateDir });
+  const antigravityVersion = readAntigravityHostVersion({
+    exePath: resolvedExe.exePath || '',
+    channel: 'stable',
+    stateDir: paths.stateDir,
+  });
   const antigravityRunning = isAntigravityProcessRunning({ channel: 'stable', extraExeNames });
+  const dbCompatibility = checkConversationDbCompatibility(paths.conversationsDir);
   const accountSwitch = getAccountSwitchSupport();
   const singleInstanceStatus = await readSingleInstanceStatus().catch(() => null);
 
@@ -113,8 +121,10 @@ async function cmdDoctor() {
     portFile: paths.portFile,
     debugPort: port,
     conversationsDirExists: fs.existsSync(paths.conversationsDir),
+    dbCompatibility,
     antigravityExe: resolvedExe.exePath || null,
     antigravityExeSource: resolvedExe.source || null,
+    antigravityVersion: antigravityVersion || null,
     antigravityRunning,
     antigravityPages: antigravityPages.map((p) => ({ id: p.id, title: p.title, url: p.url.split('?')[0] })),
     daemonPid,
@@ -194,7 +204,8 @@ async function cmdVerify() {
                 hasQuotaChip: Boolean(document.getElementById('aq-quota-chip')),
                 quotaText: document.getElementById('aq-quota-chip')?.textContent || '',
                 turnUsageCount: document.querySelectorAll('[data-aq-turn-usage]').length,
-                cascadeId: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : ''
+                cascadeId: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : '',
+                compat: window.__aqGetCompatReport ? window.__aqGetCompatReport() : null
               }))()`,
               returnByValue: true,
             },
@@ -221,8 +232,13 @@ async function cmdVerify() {
     console.error('Failed to evaluate Antigravity page target.');
     process.exit(1);
   }
+  const compatOk = matchedEval?.compat ? matchedEval.compat.ok !== false : true;
   console.log(
-    JSON.stringify({ ok: Boolean(matchedEval?.version && matchedEval?.hasQuotaChip), ...matchedEval }, null, 2)
+    JSON.stringify(
+      { ok: Boolean(matchedEval?.version && matchedEval?.hasQuotaChip && compatOk), ...matchedEval },
+      null,
+      2
+    )
   );
 }
 
