@@ -366,6 +366,13 @@
         return 'native';
       }
     })(),
+    showClaudeQuota: (() => {
+      try {
+        return localStorage.getItem('aq_show_claude_quota_v1') === '1';
+      } catch {
+        return false;
+      }
+    })(),
     externalEditors: (() => {
       const plat =
         typeof window.process?.platform === 'string' && window.process.platform
@@ -7774,7 +7781,7 @@
         ? `<span class="aq-update-dot" title="${escapeHtml(`发现新版本 v${u.latestVersion}`)}"></span>`
         : '';
 
-    const groups = state.quotaData?.groups || [];
+    const groups = filterVisibleQuotaGroups(state.quotaData?.groups || [], { fallbackToAll: true });
     const activeGroup = groups.length > 0 ? matchQuotaGroup(groups, state.selectedModelLabel) : null;
     const { fiveHour, weekly } = activeGroup ? extractQuotaBuckets(activeGroup) : { fiveHour: null, weekly: null };
     const ctx = getActiveContext();
@@ -7890,7 +7897,7 @@
     }
     state.quotaTooltipAnchor = chipEl;
     const tt = ensureTooltipEl('aq-quota-tooltip');
-    const groups = state.quotaData?.groups || [];
+    const groups = filterVisibleQuotaGroups(state.quotaData?.groups || []);
     const activeGroup = matchQuotaGroup(groups, state.selectedModelLabel);
     const ctx = getActiveContext();
     const ctxSectionHtml = ctx
@@ -9308,7 +9315,7 @@
     const planLabel = (isCur && state.userProfile?.planName) || acct.planName || '';
     const liveSnap = isCur ? buildCurrentQuotaSnapshot() : null;
     const snap = liveSnap || acct.quotaSnapshot || null;
-    const groups = Array.isArray(snap?.groups) ? snap.groups : [];
+    const groups = filterVisibleQuotaGroups(Array.isArray(snap?.groups) ? snap.groups : []);
     const nowMs = Date.now();
 
     const subLabel = isCur
@@ -11169,6 +11176,50 @@
 
   applyShowCollapsedGroupCountDom(state.showCollapsedGroupCount);
 
+  function syncShowClaudeQuotaSwitchesInPlace() {
+    const isOn = state.showClaudeQuota === true;
+    const ksBtn = document.querySelector('#aq-key-settings-modal [data-aq-ks-claude-quota]');
+    if (ksBtn) {
+      ksBtn.classList.toggle('is-on', isOn);
+      ksBtn.setAttribute('aria-checked', isOn ? 'true' : 'false');
+    }
+    const stgBtns = document.querySelectorAll('[data-aq-stg-claude-quota]');
+    for (let i = 0; i < stgBtns.length; i++) {
+      const btn = stgBtns[i];
+      btn.setAttribute('aria-checked', isOn ? 'true' : 'false');
+      btn.classList.toggle('bg-primary', isOn);
+      btn.classList.toggle('bg-secondary', !isOn);
+      const thumb = btn.firstElementChild;
+      if (thumb?.style) {
+        thumb.style.transform = isOn ? 'translateX(24px)' : 'translateX(4px)';
+      }
+    }
+  }
+
+  function setShowClaudeQuotaPref(nextShow, { notifyDaemon = true } = {}) {
+    const cleanShow = nextShow === true;
+    const changed = state.showClaudeQuota !== cleanShow;
+    state.showClaudeQuota = cleanShow;
+    try {
+      localStorage.setItem('aq_show_claude_quota_v1', cleanShow ? '1' : '0');
+    } catch {}
+    syncShowClaudeQuotaSwitchesInPlace();
+    if (changed) {
+      renderQuotaChipContent();
+      const tt = document.getElementById('aq-quota-tooltip');
+      if (tt && tt.getAttribute('data-visible') === '1' && state.quotaTooltipAnchor) {
+        showQuotaTooltip(state.quotaTooltipAnchor);
+      }
+      hideAccountQuotaTooltip();
+      if (state.usageStats.open) {
+        renderUsageStatsModal();
+      }
+    }
+    if (notifyDaemon) {
+      sendUiPrefsAction({ type: 'set-show-claude-quota', show: cleanShow });
+    }
+  }
+
   function closeKeySettingsModal() {
     if (state.keySettingsTimer) {
       clearTimeout(state.keySettingsTimer);
@@ -11197,6 +11248,7 @@
         ? '当前正使用环境变量 Key，填写后优先使用此处配置'
         : '粘贴智谱 BigModel 或 OpenAI 兼容 API Key';
     const showCollapsedCount = state.showCollapsedGroupCount !== false;
+    const showClaudeQuota = state.showClaudeQuota === true;
 
     overlay.innerHTML = `
       <div class="aq-ks-dialog">
@@ -11219,6 +11271,13 @@
             <span class="aq-ks-note">文件夹收起时在右侧淡化显示包含的对话数</span>
           </div>
           <button type="button" role="switch" class="aq-ks-switch ${showCollapsedCount ? 'is-on' : ''}" data-aq-ks-collapsed-count="1" aria-checked="${showCollapsedCount ? 'true' : 'false'}" aria-label="显示收起文件夹数字"><span class="aq-ks-switch-thumb"></span></button>
+        </div>
+        <div class="aq-ks-toggle-row">
+          <div class="aq-ks-toggle-copy">
+            <span class="aq-ks-toggle-title">显示 Claude 额度</span>
+            <span class="aq-ks-note">关闭时隐藏配额卡片、参考满额及历史中的 Claude 额度</span>
+          </div>
+          <button type="button" role="switch" class="aq-ks-switch ${showClaudeQuota ? 'is-on' : ''}" data-aq-ks-claude-quota="1" aria-checked="${showClaudeQuota ? 'true' : 'false'}" aria-label="显示 Claude 额度"><span class="aq-ks-switch-thumb"></span></button>
         </div>
         <div class="aq-ks-quota-row">
           <div class="aq-ks-toggle-copy">
@@ -11345,6 +11404,10 @@
         setShowCollapsedGroupCountPref(!state.showCollapsedGroupCount, { notifyDaemon: true });
         return;
       }
+      if (ev.target?.closest?.('[data-aq-ks-claude-quota]')) {
+        setShowClaudeQuotaPref(!state.showClaudeQuota, { notifyDaemon: true });
+        return;
+      }
       if (ev.target?.closest?.('[data-aq-ks-save]')) {
         submitConfig();
       }
@@ -11381,6 +11444,17 @@
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '');
     return slug || 'other';
+  }
+
+  function isClaudeQuotaVisible() {
+    return state.showClaudeQuota === true;
+  }
+
+  function filterVisibleQuotaGroups(groups, { fallbackToAll = false } = {}) {
+    if (!Array.isArray(groups) || groups.length === 0) return [];
+    if (isClaudeQuotaVisible()) return groups;
+    const filtered = groups.filter((g) => classifyClientPoolKey(g) !== 'third_party');
+    return fallbackToAll && filtered.length === 0 ? groups : filtered;
   }
 
   function shortMatrixPoolLabel(poolKey, displayName = '') {
@@ -11545,6 +11619,7 @@
       const g = groups[i];
       if (!g || typeof g !== 'object') continue;
       const poolKey = classifyClientPoolKey(g);
+      if (!isClaudeQuotaVisible() && poolKey === 'third_party') continue;
       if (seenPools.has(poolKey)) continue;
       seenPools.add(poolKey);
       const poolLabel = shortMatrixPoolLabel(poolKey, g.displayName);
@@ -11570,7 +11645,7 @@
       <div class="aq-qcap-sec">
         <div class="aq-qcap-hdr">
           <span class="aq-qcap-title" data-aq-open-history="${escapeHtml(normEmail)}" title="点击查看账户历史额度">官方参考满额</span>
-          <span class="aq-qcap-legend"><span><span class="aq-qcap-dot"></span>实测</span><span>无点为推算</span></span>
+          <span class="aq-qcap-legend"><span><span class="aq-qcap-dot"></span>实测</span></span>
         </div>
         <table class="aq-qcap-table">
           <thead><tr><th>模型组</th><th>5h 满额</th><th>周满额</th></tr></thead>
@@ -12071,6 +12146,7 @@
     const rawRecords = Array.isArray(data?.records) ? data.records : [];
     const filteredRecords = rawRecords.filter((r) => {
       if (!r) return false;
+      if (!isClaudeQuotaVisible() && r.poolKey === 'third_party') return false;
       if (us.historyEmail && String(r.normEmail || r.email || '').trim().toLowerCase() !== us.historyEmail) {
         return false;
       }
@@ -12137,7 +12213,7 @@
     const accountGroups = new Map();
     for (let i = 0; i < summaries.length; i++) {
       const s = summaries[i];
-      if (s.poolKey === 'third_party') continue;
+      if (!isClaudeQuotaVisible() && s.poolKey === 'third_party') continue;
       const norm = String(s.normEmail || s.email || '').trim().toLowerCase();
       if (!norm) continue;
       let ag = accountGroups.get(norm);
@@ -15893,6 +15969,7 @@
       extEl = null;
     }
     const isOn = state.showCollapsedGroupCount !== false;
+    const isClaudeOn = state.showClaudeQuota === true;
     if (!extEl) {
       extEl = document.createElement('div');
       extEl.className = 'mt-8 w-full space-y-2';
@@ -15931,6 +16008,19 @@
               </button>
             </div>
           </div>
+          <div class="py-2 px-3 w-full bg-transparent flex justify-between gap-4 items-center">
+            <div class="flex-1 flex flex-col gap-0.5">
+              <div class="flex items-center gap-1.5">
+                <span id="aq-stg-claude-quota-lbl">显示 Claude 额度</span>
+              </div>
+              <span class="text-sm text-muted-foreground whitespace-pre-wrap">关闭时隐藏配额悬浮框、切号副框与账户历史额度中的所有 Claude 相关额度（默认隐藏）。</span>
+            </div>
+            <div class="shrink-0">
+              <button type="button" role="switch" data-aq-stg-claude-quota="1" aria-checked="${isClaudeOn ? 'true' : 'false'}" aria-labelledby="aq-stg-claude-quota-lbl" class="relative inline-flex items-center rounded-full transition-colors duration-200 ease-in-out shrink-0 h-6 w-11 ${isClaudeOn ? 'bg-primary' : 'bg-secondary'} cursor-pointer">
+                <span class="inline-block rounded-full bg-white transition-transform duration-200 ease-in-out shadow-sm h-4 w-4" style="transform: ${isClaudeOn ? 'translateX(24px)' : 'translateX(4px)'};"></span>
+              </button>
+            </div>
+          </div>
           <div class="py-2.5 px-3 w-full bg-transparent flex flex-col gap-2">
             <div class="flex flex-col gap-0.5">
               <span>配额百分比配色</span>
@@ -15957,11 +16047,19 @@
           ev.preventDefault();
           ev.stopPropagation();
           setShowCollapsedGroupCountPref(!state.showCollapsedGroupCount, { notifyDaemon: true });
+          return;
+        }
+        const claudeSwitchBtn = ev.target?.closest?.('[data-aq-stg-claude-quota]');
+        if (claudeSwitchBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setShowClaudeQuotaPref(!state.showClaudeQuota, { notifyDaemon: true });
         }
       });
       screenWrap.appendChild(extEl);
     } else {
       syncCollapsedGroupCountSwitchesInPlace();
+      syncShowClaudeQuotaSwitchesInPlace();
       syncFileOpenDefaultControlsInPlace();
       syncQuotaColorThemeControlsInPlace();
     }
@@ -20548,6 +20646,9 @@
       }
       if (payload && typeof payload.showCollapsedGroupCount === 'boolean') {
         setShowCollapsedGroupCountPref(payload.showCollapsedGroupCount, { notifyDaemon: false });
+      }
+      if (payload && typeof payload.showClaudeQuota === 'boolean') {
+        setShowClaudeQuotaPref(payload.showClaudeQuota, { notifyDaemon: false });
       }
       const mode =
         payload?.convWidthMode === 'full'

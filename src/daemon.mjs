@@ -80,6 +80,7 @@ import {
   updateDetachedWindowBoundsPref,
   updateFileOpenDefaultPref,
   updateQuotaColorThemePref,
+  updateShowClaudeQuotaPref,
   updateShowCollapsedGroupCountPref,
   updateThinkingSourcePref,
 } from './ui-prefs.mjs';
@@ -893,6 +894,7 @@ export async function runDaemon({
       convMaxWidth: store.convMaxWidth,
       thinkingTranslateSource: store.thinkingTranslateSource || 'auto',
       showCollapsedGroupCount: store.showCollapsedGroupCount !== false,
+      showClaudeQuota: store.showClaudeQuota === true,
       fileOpenDefault: store.fileOpenDefault || 'builtin',
       quotaColorTheme: store.quotaColorTheme || DEFAULT_QUOTA_COLOR_THEME,
       hostCompat: {
@@ -957,6 +959,11 @@ export async function runDaemon({
     }
     if (type === 'set-show-collapsed-group-count') {
       const store = updateShowCollapsedGroupCountPref(paths.uiPrefsFile, msg?.show !== false);
+      await pushUiPrefsToAllSessions({ store });
+      return;
+    }
+    if (type === 'set-show-claude-quota') {
+      const store = updateShowClaudeQuotaPref(paths.uiPrefsFile, msg?.show === true);
       await pushUiPrefsToAllSessions({ store });
       return;
     }

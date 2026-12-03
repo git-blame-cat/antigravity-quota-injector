@@ -194,6 +194,7 @@ function buildStoreObject({
   conv,
   thinkingSource = 'auto',
   showCollapsedGroupCount = true,
+  showClaudeQuota = false,
   fileOpenDefault = 'builtin',
   quotaColorTheme = DEFAULT_QUOTA_COLOR_THEME,
   detachedWindowBounds = null,
@@ -211,6 +212,7 @@ function buildStoreObject({
     ...conv,
     ...(cleanThinking !== 'auto' ? { thinkingTranslateSource: cleanThinking } : {}),
     ...(showCollapsedGroupCount === false ? { showCollapsedGroupCount: false } : {}),
+    ...(showClaudeQuota === true ? { showClaudeQuota: true } : {}),
     ...(cleanFileOpen !== 'builtin' ? { fileOpenDefault: cleanFileOpen } : {}),
     ...(cleanQuotaTheme !== DEFAULT_QUOTA_COLOR_THEME ? { quotaColorTheme: cleanQuotaTheme } : {}),
     ...(hasBounds ? { detachedWindowBounds: cleanBounds } : {}),
@@ -236,6 +238,7 @@ export function readUiPrefsStore(filePath) {
       conv,
       thinkingSource: parsed.thinkingTranslateSource,
       showCollapsedGroupCount: parsed.showCollapsedGroupCount !== false,
+      showClaudeQuota: parsed.showClaudeQuota === true,
       fileOpenDefault: parsed.fileOpenDefault,
       quotaColorTheme: parsed.quotaColorTheme,
       detachedWindowBounds: parsed.detachedWindowBounds,
@@ -256,6 +259,7 @@ export function updateConversationWidthPref(filePath, { mode, width } = {}) {
     conv,
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
@@ -276,6 +280,7 @@ export function updateThinkingSourcePref(filePath, source) {
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: source,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
@@ -296,6 +301,28 @@ export function updateShowCollapsedGroupCountPref(filePath, show) {
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: show !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
+    fileOpenDefault: current.fileOpenDefault,
+    quotaColorTheme: current.quotaColorTheme,
+    detachedWindowBounds: current.detachedWindowBounds,
+    compatState: current.compatState,
+  });
+  if (filePath) {
+    atomicWriteJson(filePath, next);
+  }
+  return next;
+}
+
+/**
+ * 更新并原子落盘是否展示 Claude（第三方）相关额度偏好（默认隐藏）。
+ */
+export function updateShowClaudeQuotaPref(filePath, show) {
+  const current = readUiPrefsStore(filePath);
+  const next = buildStoreObject({
+    conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
+    thinkingSource: current.thinkingTranslateSource,
+    showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: show === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
@@ -316,6 +343,7 @@ export function updateFileOpenDefaultPref(filePath, target) {
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: target,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
@@ -328,7 +356,7 @@ export function updateFileOpenDefaultPref(filePath, target) {
 }
 
 /**
- * 更新并原子落盘底栏配额百分比配色方案偏好（默认 macos）。
+ * 更新并原子落盘底栏配额百分比配色方案偏好（默认 native）。
  */
 export function updateQuotaColorThemePref(filePath, theme) {
   const current = readUiPrefsStore(filePath);
@@ -336,6 +364,7 @@ export function updateQuotaColorThemePref(filePath, theme) {
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: theme,
     detachedWindowBounds: current.detachedWindowBounds,
@@ -378,6 +407,7 @@ export function updateDetachedWindowBoundsPref(filePath, { cascadeId = '', bound
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: { last: cleanBounds, byCid: nextByCid },
@@ -409,6 +439,7 @@ export function updateCompatStatePref(filePath, { lastOkHostVersion, dismissedSi
     conv: { convWidthMode: current.convWidthMode, convMaxWidth: current.convMaxWidth },
     thinkingSource: current.thinkingTranslateSource,
     showCollapsedGroupCount: current.showCollapsedGroupCount !== false,
+    showClaudeQuota: current.showClaudeQuota === true,
     fileOpenDefault: current.fileOpenDefault,
     quotaColorTheme: current.quotaColorTheme,
     detachedWindowBounds: current.detachedWindowBounds,
