@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isThirdPartyQuotaPoolKey } from './formatting.mjs';
 
 export function hasPaidSubscription(account) {
   const plan = String(account?.planName || '').trim();
@@ -6,9 +7,13 @@ export function hasPaidSubscription(account) {
   return !/^(?:free|standard|none)$/i.test(plan);
 }
 
-export function hasEnabledKeepAliveSwitch(keepAliveState) {
+export function hasEnabledKeepAliveSwitch(keepAliveState, { includeClaude = true } = {}) {
   const pools = keepAliveState?.pools && typeof keepAliveState.pools === 'object' ? keepAliveState.pools : {};
-  return Object.values(pools).some((cfg) => Boolean(cfg?.enabled));
+  return Object.entries(pools).some(([poolKey, cfg]) => {
+    if (!cfg?.enabled) return false;
+    if (!includeClaude && isThirdPartyQuotaPoolKey(poolKey)) return false;
+    return true;
+  });
 }
 
 /**
@@ -20,6 +25,7 @@ export function planBatchKeepAliveRun({
   activeEmail = '',
   liveProfile = null,
   getKeepAliveState,
+  includeClaude = true,
 } = {}) {
   const list = Array.isArray(accounts) ? accounts : [];
   const normActive = String(activeEmail || '').trim().toLowerCase();
@@ -52,7 +58,7 @@ export function planBatchKeepAliveRun({
     }
     paidCount += 1;
     const kaState = typeof getKeepAliveState === 'function' ? getKeepAliveState(acct.email) : null;
-    if (!hasEnabledKeepAliveSwitch(kaState)) {
+    if (!hasEnabledKeepAliveSwitch(kaState, { includeClaude })) {
       continue;
     }
     const target = {
@@ -89,6 +95,7 @@ export function computeBatchEligibleSummary({
   accounts = [],
   activeEmail = '',
   getKeepAliveState,
+  includeClaude = true,
 } = {}) {
   const list = Array.isArray(accounts) ? accounts : [];
   const normActive = String(activeEmail || '').trim().toLowerCase();
@@ -105,7 +112,7 @@ export function computeBatchEligibleSummary({
     }
     paidCount += 1;
     const kaState = typeof getKeepAliveState === 'function' ? getKeepAliveState(acct.email) : null;
-    if (hasEnabledKeepAliveSwitch(kaState)) {
+    if (hasEnabledKeepAliveSwitch(kaState, { includeClaude })) {
       eligibleCount += 1;
     }
   }

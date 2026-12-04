@@ -360,6 +360,14 @@ export function formatContextK(tokens) {
   return `${Math.round(n / 1000)}k`;
 }
 
+export function formatContextTokensPrecise(tokens) {
+  const n = Number(tokens);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n < 1000) return `${Math.round(n)}`;
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
 export function contextLevelClass(usedTokens, maxTokens) {
   const used = Number(usedTokens);
   const max = Number(maxTokens);
@@ -661,6 +669,12 @@ export function resolveQuotaPoolKey(group) {
     return `pool:${buckets.map((b) => String(b.bucketId || '').trim().toLowerCase()).filter(Boolean).sort().join('+')}`;
   }
   return '';
+}
+
+export function isThirdPartyQuotaPoolKey(poolKey = '') {
+  const s = String(poolKey || '').trim().toLowerCase();
+  if (!s) return false;
+  return s === 'third_party' || /\b3p\b|3p-|claude|gpt|opus|sonnet|haiku|第三方/.test(s);
 }
 
 export function classifyQuotaGroupKeepAlive(group) {

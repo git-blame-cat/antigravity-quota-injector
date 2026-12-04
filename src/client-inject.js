@@ -361,7 +361,9 @@
     quotaColorTheme: (() => {
       try {
         const v = String(localStorage.getItem('aq_quota_color_theme_v1') || '').trim().toLowerCase();
-        return ['native', 'macos', 'slate-rose', 'morandi', 'mono-crit'].includes(v) ? v : 'native';
+        return ['native', 'native-soft', 'native-champagne', 'native-smoke', 'macos'].includes(v)
+          ? v
+          : 'native';
       } catch {
         return 'native';
       }
@@ -1117,9 +1119,6 @@
         border-color: transparent;
         outline: none;
       }
-      #aq-quota-chip[data-loading="1"] {
-        opacity: 0.72;
-      }
       #aq-quota-chip .aq-chip-sep {
         margin: 0;
         font-weight: 700;
@@ -1187,29 +1186,29 @@
         --aq-qc-warn: #c26d18;
         --aq-qc-crit: #d14343;
       }
+      html[data-aq-quota-theme="native-soft"],
+      [data-aq-quota-theme-opt="native-soft"] {
+        --aq-qc-ok: #38383e;
+        --aq-qc-warn: #a8743a;
+        --aq-qc-crit: #ba5b5b;
+      }
+      html[data-aq-quota-theme="native-champagne"],
+      [data-aq-quota-theme-opt="native-champagne"] {
+        --aq-qc-ok: #45454c;
+        --aq-qc-warn: #9e7342;
+        --aq-qc-crit: #b35c5c;
+      }
+      html[data-aq-quota-theme="native-smoke"],
+      [data-aq-quota-theme-opt="native-smoke"] {
+        --aq-qc-ok: #52525b;
+        --aq-qc-warn: #9c713c;
+        --aq-qc-crit: #b05858;
+      }
       html[data-aq-quota-theme="macos"],
       [data-aq-quota-theme-opt="macos"] {
         --aq-qc-ok: #248a3d;
         --aq-qc-warn: #c96a00;
         --aq-qc-crit: #d70015;
-      }
-      html[data-aq-quota-theme="slate-rose"],
-      [data-aq-quota-theme-opt="slate-rose"] {
-        --aq-qc-ok: #475569;
-        --aq-qc-warn: #d97706;
-        --aq-qc-crit: #e11d48;
-      }
-      html[data-aq-quota-theme="morandi"],
-      [data-aq-quota-theme-opt="morandi"] {
-        --aq-qc-ok: #4c7362;
-        --aq-qc-warn: #b87642;
-        --aq-qc-crit: #b85454;
-      }
-      html[data-aq-quota-theme="mono-crit"],
-      [data-aq-quota-theme-opt="mono-crit"] {
-        --aq-qc-ok: #3f3f46;
-        --aq-qc-warn: #71717a;
-        --aq-qc-crit: #dc2626;
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]),
       :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="native"],
@@ -1219,6 +1218,27 @@
         --aq-qc-warn: #f5b85b;
         --aq-qc-crit: #f27474;
       }
+      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="native-soft"],
+      html[data-aq-quota-theme="native-soft"] :is(body.dark, body.theme-dark),
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="native-soft"] {
+        --aq-qc-ok: #dcdce2;
+        --aq-qc-warn: #d9b078;
+        --aq-qc-crit: #db8686;
+      }
+      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="native-champagne"],
+      html[data-aq-quota-theme="native-champagne"] :is(body.dark, body.theme-dark),
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="native-champagne"] {
+        --aq-qc-ok: #d0d0d8;
+        --aq-qc-warn: #cfa978;
+        --aq-qc-crit: #d48585;
+      }
+      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="native-smoke"],
+      html[data-aq-quota-theme="native-smoke"] :is(body.dark, body.theme-dark),
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="native-smoke"] {
+        --aq-qc-ok: #c2c2cc;
+        --aq-qc-warn: #cca776;
+        --aq-qc-crit: #cf8282;
+      }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="macos"],
       html[data-aq-quota-theme="macos"] :is(body.dark, body.theme-dark),
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="macos"] {
@@ -1226,34 +1246,22 @@
         --aq-qc-warn: #ff9f0a;
         --aq-qc-crit: #ff453a;
       }
-      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="slate-rose"],
-      html[data-aq-quota-theme="slate-rose"] :is(body.dark, body.theme-dark),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="slate-rose"] {
-        --aq-qc-ok: #cbd5e1;
-        --aq-qc-warn: #fbbf24;
-        --aq-qc-crit: #fb7185;
-      }
-      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="morandi"],
-      html[data-aq-quota-theme="morandi"] :is(body.dark, body.theme-dark),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="morandi"] {
-        --aq-qc-ok: #84b09d;
-        --aq-qc-warn: #d9a477;
-        --aq-qc-crit: #dc8383;
-      }
-      :is(html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"])[data-aq-quota-theme="mono-crit"],
-      html[data-aq-quota-theme="mono-crit"] :is(body.dark, body.theme-dark),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) [data-aq-quota-theme-opt="mono-crit"] {
-        --aq-qc-ok: #d4d4d8;
-        --aq-qc-warn: #a1a1aa;
-        --aq-qc-crit: #f87171;
-      }
-      #aq-quota-chip .aq-lvl-ok {
+      #aq-quota-chip .aq-lvl-ok,
+      #aq-context-chip .aq-lvl-ok,
+      .aq-ctx-pct-val.aq-lvl-ok,
+      .aq-qp-ctx-pct.aq-lvl-ok {
         color: var(--aq-qc-ok);
       }
-      #aq-quota-chip .aq-lvl-warn {
+      #aq-quota-chip .aq-lvl-warn,
+      #aq-context-chip .aq-lvl-warn,
+      .aq-ctx-pct-val.aq-lvl-warn,
+      .aq-qp-ctx-pct.aq-lvl-warn {
         color: var(--aq-qc-warn);
       }
-      #aq-quota-chip .aq-lvl-crit {
+      #aq-quota-chip .aq-lvl-crit,
+      #aq-context-chip .aq-lvl-crit,
+      .aq-ctx-pct-val.aq-lvl-crit,
+      .aq-qp-ctx-pct.aq-lvl-crit {
         color: var(--aq-qc-crit);
       }
 
@@ -1282,30 +1290,143 @@
         font-size: 10px;
       }
       #aq-context-tooltip {
-        width: auto;
-        min-width: 0;
-        max-width: min(280px, calc(100vw - 24px));
-        padding: 6px 10px;
-        border-radius: 8px;
+        width: 224px;
+        min-width: 210px;
+        max-width: min(244px, calc(100vw - 24px));
+        padding: 11px 13px;
+        border-radius: 12px;
         background: #ffffff;
         color: #18181b;
         border: 1px solid rgba(15, 23, 42, 0.085);
-        box-shadow: 0 10px 24px -6px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.05);
-        font-size: 11px;
-        line-height: 16px;
-        white-space: nowrap;
+        box-shadow: 0 18px 38px -8px rgba(15, 23, 42, 0.14), 0 3px 10px rgba(15, 23, 42, 0.05);
+        font-size: 10.5px;
+        line-height: 1.35;
+        white-space: normal;
       }
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) #aq-context-tooltip {
         background: #191a20;
         color: #f4f4f6;
         border-color: rgba(255, 255, 255, 0.09);
-        box-shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.34);
+        box-shadow: 0 22px 48px -10px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.34);
       }
-      .aq-ctx-tt-row {
+      .aq-ctx-panel {
         display: flex;
-        align-items: center;
-        justify-content: center;
+        flex-direction: column;
         gap: 6px;
+      }
+      .aq-ctx-title {
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        color: #71717a;
+      }
+      .aq-ctx-summary {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        font-variant-numeric: tabular-nums;
+      }
+      .aq-ctx-pct {
+        font-size: 11px;
+        line-height: 1.3;
+        font-weight: 400;
+        color: #18181b;
+      }
+      .aq-ctx-pct-val {
+        font-weight: 400;
+      }
+      .aq-ctx-total {
+        font-size: 10px;
+        font-weight: 400;
+        color: #71717a;
+        text-align: right;
+      }
+      .aq-ctx-bar {
+        display: flex;
+        width: 100%;
+        height: 4.5px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(24, 24, 27, 0.08);
+      }
+      .aq-ctx-seg {
+        height: 100%;
+        transition: width 160ms ease;
+      }
+      .aq-ctx-seg-inst {
+        background: rgba(24, 24, 27, 0.7);
+      }
+      .aq-ctx-seg-conv {
+        background: rgba(24, 24, 27, 0.38);
+      }
+      .aq-ctx-list {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        align-items: center;
+        column-gap: 6px;
+        row-gap: 4px;
+        margin: 1px 0 0;
+        padding: 0;
+        font-size: 10.5px;
+        line-height: 1.35;
+        font-variant-numeric: tabular-nums;
+      }
+      .aq-ctx-dot {
+        width: 5.5px;
+        height: 5.5px;
+        border-radius: 999px;
+        box-sizing: border-box;
+      }
+      .aq-ctx-dot-inst {
+        background: rgba(24, 24, 27, 0.7);
+      }
+      .aq-ctx-dot-conv {
+        background: rgba(24, 24, 27, 0.38);
+      }
+      .aq-ctx-dot-free {
+        background: rgba(24, 24, 27, 0.05);
+        border: 1.2px solid rgba(24, 24, 27, 0.24);
+      }
+      .aq-ctx-lbl {
+        color: #18181b;
+        font-weight: 400;
+        margin: 0;
+      }
+      .aq-ctx-val {
+        color: #18181b;
+        font-weight: 400;
+        text-align: right;
+        margin: 0;
+      }
+      .aq-ctx-empty {
+        font-size: 10.5px;
+        color: #71717a;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-title,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-total,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-empty {
+        color: #9a9aa4;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-pct,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-lbl,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-val {
+        color: #f4f4f6;
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-bar {
+        background: rgba(255, 255, 255, 0.1);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-seg-inst,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-dot-inst {
+        background: rgba(244, 244, 247, 0.78);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-seg-conv,
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-dot-conv {
+        background: rgba(244, 244, 247, 0.42);
+      }
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-ctx-dot-free {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(244, 244, 247, 0.32);
       }
       :is(body.dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-floating-tooltip {
         background: #24242d;
@@ -1510,7 +1631,7 @@
         width: 344px;
         min-width: 308px;
         max-width: min(356px, calc(100vw - 24px));
-        padding: 13px 14px;
+        padding: 13px 14px 10px;
         border-radius: 12px;
         background: #ffffff;
         color: #18181b;
@@ -1611,27 +1732,14 @@
       :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qp-ctx-val {
         color: #e4e4e7;
       }
-      .aq-qp-ctx-strong {
+      .aq-qp-ctx-pct {
         font-weight: 400;
-        color: inherit;
       }
-      .aq-qp-ctx-strong.aq-lvl-muted {
+      .aq-qp-ctx-pct.aq-lvl-muted {
         color: #71717a;
       }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qp-ctx-strong.aq-lvl-muted {
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qp-ctx-pct.aq-lvl-muted {
         color: #9697a3;
-      }
-      .aq-qp-ctx-strong.aq-lvl-warn {
-        color: #c27803;
-      }
-      .aq-qp-ctx-strong.aq-lvl-crit {
-        color: #dc2626;
-      }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qp-ctx-strong.aq-lvl-warn {
-        color: #fbbf24;
-      }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-qp-ctx-strong.aq-lvl-crit {
-        color: #f87171;
       }
 
       .aq-qp-groups {
@@ -2476,7 +2584,7 @@
         opacity: 1;
       }
       .aq-q-update {
-        margin-top: 5px;
+        margin-top: 6px;
         display: flex;
         flex-wrap: wrap;
         align-items: center;
@@ -2519,6 +2627,18 @@
         width: 11px;
         height: 11px;
         flex-shrink: 0;
+      }
+      .aq-theme-cycle-btn {
+        padding: 3px 4px;
+      }
+      .aq-theme-cycle-dots {
+        display: inline-flex;
+        align-items: center;
+        gap: 2.5px;
+      }
+      .aq-theme-cycle-dots .aq-qt-dot {
+        width: 4.5px;
+        height: 4.5px;
       }
 
       /* D4 Independent Official-Quota Matrix inside both tooltips */
@@ -4469,7 +4589,14 @@
         height: 30px !important;
         min-height: 30px !important;
       }
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-slot="primary"],
       .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-testid="new-conversation-button"] {
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
+        width: auto !important;
+        height: 30px !important;
+      }
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-testid="new-conversation-button"] {
         flex: 1 1 auto !important;
         min-width: 0 !important;
         width: auto !important;
@@ -4481,12 +4608,28 @@
         border: 0 !important;
         box-shadow: none !important;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-testid="new-conversation-button"]:hover {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-testid="new-conversation-button"]:hover {
         background-color: var(--sidebar-muted, rgba(24, 24, 27, 0.045)) !important;
         color: var(--foreground, #18181b) !important;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]),
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]) {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-slot="secondary"] {
+        flex: 0 0 26px !important;
+        width: 26px !important;
+        min-width: 26px !important;
+        max-width: 26px !important;
+        height: 26px !important;
+        padding: 0 !important;
+        overflow: hidden !important;
+      }
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-wrap="1"] {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+      }
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-wrap="1"] > :not([data-aq-nav-control="1"]) {
+        display: none !important;
+      }
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"] {
         flex: 0 0 26px !important;
         width: 26px !important;
         min-width: 26px !important;
@@ -4500,39 +4643,34 @@
         color: var(--muted-foreground, #71717a) !important;
         transition: background-color 120ms ease, color 120ms ease;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]) > span.truncate,
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]) > span.truncate {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"] > span.truncate {
         display: none !important;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]) svg,
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]) svg {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"] svg {
         width: 15px !important;
         height: 15px !important;
         display: block;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]):hover,
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]):hover {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"]:hover {
         background-color: var(--sidebar-muted, rgba(24, 24, 27, 0.055)) !important;
         color: var(--foreground, #18181b) !important;
       }
-      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-active="1"] {
+      .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"][data-aq-nav-active="1"] {
         background-color: rgba(24, 24, 27, 0.075) !important;
         color: var(--foreground, #18181b) !important;
       }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-testid="new-conversation-button"]:hover {
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-testid="new-conversation-button"]:hover {
         background-color: rgba(255, 255, 255, 0.055) !important;
         color: #f4f4f7 !important;
       }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]),
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]) {
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"] {
         color: #9a9aa6 !important;
       }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > a:not([data-testid="new-conversation-button"]):hover,
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > button:not([data-testid="new-conversation-button"]):hover {
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"]:hover {
         background-color: rgba(255, 255, 255, 0.075) !important;
         color: #f4f4f7 !important;
       }
-      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] > [data-aq-nav-active="1"] {
+      :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .bg-sidebar [data-testid="sidebar-navigation-items"][data-aq-nav-inline="1"] [data-aq-nav-control="1"][data-aq-nav-active="1"] {
         background-color: rgba(255, 255, 255, 0.11) !important;
         color: #ffffff !important;
       }
@@ -7581,9 +7719,21 @@
     const cid = extractCascadeId();
     const payload = state.turnsPayload;
     if (!cid || !payload || payload.cascadeId !== cid || !payload.latestContext) return null;
-    const { usedTokens, maxTokens } = payload.latestContext;
+    const { usedTokens, maxTokens, instructionTokens, conversationTokens } = payload.latestContext;
     if (!(Number(usedTokens) > 0 && Number(maxTokens) > 0)) return null;
-    return { usedTokens: Number(usedTokens), maxTokens: Number(maxTokens) };
+    const used = Number(usedTokens);
+    const max = Number(maxTokens);
+    const hasBreakdown =
+      Number.isFinite(Number(instructionTokens)) &&
+      Number.isFinite(Number(conversationTokens)) &&
+      Number(instructionTokens) + Number(conversationTokens) > 0;
+    return {
+      usedTokens: used,
+      maxTokens: max,
+      freeTokens: Math.max(0, max - used),
+      instructionTokens: hasBreakdown ? Math.max(0, Number(instructionTokens)) : null,
+      conversationTokens: hasBreakdown ? Math.max(0, Number(conversationTokens)) : null,
+    };
   }
 
   function resolveActiveAccountEmail() {
@@ -7672,7 +7822,7 @@
     const effective = minVisible && raw > 0 && raw < 0.04 ? 0.04 : raw;
     const filled = (effective * c).toFixed(2);
     const circ = c.toFixed(2);
-    const track = `<circle cx="9" cy="9" r="${r}" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" opacity="0.16" />`;
+    const track = `<circle class="${colorClass || ''}" cx="9" cy="9" r="${r}" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" opacity="0.22" />`;
     const arc =
       effective > 0
         ? `<circle class="${colorClass || ''}" cx="9" cy="9" r="${r}" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-dasharray="${filled} ${circ}" transform="rotate(-90 9 9)" />`
@@ -7907,7 +8057,7 @@
           return `
             <div class="aq-qp-ctx">
               <span class="aq-qp-ctx-lbl">上下文窗口</span>
-              <span class="aq-qp-ctx-val"><span class="aq-qp-ctx-strong ${lvl}">${formatContextK(ctx.usedTokens)}</span> / ${formatContextK(ctx.maxTokens)} · ${pct}%</span>
+              <span class="aq-qp-ctx-val">${formatContextK(ctx.usedTokens)} / ${formatContextK(ctx.maxTokens)} · <span class="aq-qp-ctx-pct ${lvl}">${pct}%</span></span>
             </div>
           `;
         })()
@@ -8114,10 +8264,12 @@
 
     const settingsBtnHtml = '<button type="button" class="aq-key-settings-btn" data-aq-key-settings-open="1" title="注入器设置" aria-label="注入器设置"><svg class="aq-key-settings-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 8a5.2 5.2 0 0 0-.08-.88l1.42-1.1-1.35-2.34-1.72.66a5.2 5.2 0 0 0-1.52-.88L9.68 1.6H6.32l-.27 1.86c-.55.21-1.06.51-1.52.88l-1.72-.66L1.46 6.02l1.42 1.1a5.3 5.3 0 0 0 0 1.76l-1.42 1.1 1.35 2.34 1.72-.66c.46.37.97.67 1.52.88l.27 1.86h3.36l.27-1.86c.55-.21 1.06-.51 1.52-.88l1.72.66 1.35-2.34-1.42-1.1c.05-.29.08-.58.08-.88Z"/></svg></button>';
     const usageStatsBtnHtml = '<button type="button" class="aq-key-settings-btn" data-aq-usage-stats-open="1" title="额度统计与历史" aria-label="额度统计与历史"><svg class="aq-key-settings-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13V8.5M8 13V3.5M13 13V6.5"/></svg></button>';
+    const curThemeObj = QUOTA_COLOR_THEMES.find((t) => t.id === sanitizeClientQuotaColorTheme(state.quotaColorTheme)) || QUOTA_COLOR_THEMES[0];
+    const themeCycleBtnHtml = `<button type="button" class="aq-key-settings-btn aq-theme-cycle-btn" data-aq-quota-theme-cycle="1" title="${escapeHtml(`一键切换配色（当前：${curThemeObj.label}）`)}" aria-label="一键循环切换配色"><span class="aq-theme-cycle-dots" aria-hidden="true"><span class="aq-qt-dot is-ok"></span><span class="aq-qt-dot is-warn"></span><span class="aq-qt-dot is-crit"></span></span></button>`;
 
     const updateHtml = `
       <div class="aq-q-update">
-        <span class="aq-q-foot-left">${settingsBtnHtml}${usageStatsBtnHtml}</span>
+        <span class="aq-q-foot-left">${settingsBtnHtml}${usageStatsBtnHtml}${themeCycleBtnHtml}</span>
         ${upd.currentVersion ? versionControlHtml : ''}
         ${upd.error ? `<div class="aq-update-error" role="alert">${escapeHtml(upd.error)}</div>` : ''}
       </div>
@@ -8329,6 +8481,7 @@
     const results = [];
     for (let i = 0; i < groups.length; i++) {
       const g = groups[i];
+      if (!isClaudeQuotaVisible() && classifyClientPoolKey(g) === 'third_party') continue;
       const plan = classifyQuotaGroupKeepAlive(g);
       if (!plan) continue;
       const poolCfg = state.keepAliveState?.pools?.[plan.poolKey];
@@ -8622,6 +8775,9 @@
   }
 
   async function runKeepAliveForGroup(group, { manual = false, skipPostRefresh = false } = {}) {
+    if (!isClaudeQuotaVisible() && classifyClientPoolKey(group) === 'third_party') {
+      return { ok: false, error: '' };
+    }
     const plan = classifyQuotaGroupKeepAlive(group);
     if (!plan) return { ok: false, error: '' };
     const poolKey = plan.poolKey;
@@ -9054,6 +9210,7 @@
       const enabledGroups = [];
       for (let i = 0; i < groups.length; i++) {
         const g = groups[i];
+        if (!isClaudeQuotaVisible() && classifyClientPoolKey(g) === 'third_party') continue;
         const plan = classifyQuotaGroupKeepAlive(g);
         if (!plan) continue;
         const poolCfg = state.keepAliveState?.pools?.[plan.poolKey];
@@ -9181,6 +9338,7 @@
       for (let i = 0; i < groups.length; i++) {
         if (state.disposed || state.batchKeepAlive?.active) break;
         const g = groups[i];
+        if (!isClaudeQuotaVisible() && classifyClientPoolKey(g) === 'third_party') continue;
         const plan = classifyQuotaGroupKeepAlive(g);
         if (!plan) continue;
         const poolCfg = state.keepAliveState?.pools?.[plan.poolKey];
@@ -9762,6 +9920,14 @@
         ev.stopPropagation();
         closeQuotaTooltip();
         openUsageStatsModal({ tab: 'history' });
+      });
+    }
+    const cycleThemeBtn = tt.querySelector('[data-aq-quota-theme-cycle]');
+    if (cycleThemeBtn) {
+      cycleThemeBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cycleQuotaColorThemePref();
       });
     }
     bindOpenHistoryButtons(tt);
@@ -10797,10 +10963,10 @@
 
   const QUOTA_COLOR_THEMES = [
     { id: 'native', label: '原生暖金' },
+    { id: 'native-soft', label: '柔墨浅金' },
+    { id: 'native-champagne', label: '暖炭香槟' },
+    { id: 'native-smoke', label: '烟灰淡金' },
     { id: 'macos', label: '经典三色' },
-    { id: 'slate-rose', label: '板岩玫红' },
-    { id: 'morandi', label: '莫兰迪雾感' },
-    { id: 'mono-crit', label: '极简灰阶' },
   ];
 
   function sanitizeClientQuotaColorTheme(raw) {
@@ -10827,6 +10993,7 @@
 
   function syncQuotaColorThemeControlsInPlace() {
     const cur = sanitizeClientQuotaColorTheme(state.quotaColorTheme);
+    const curObj = QUOTA_COLOR_THEMES.find((t) => t.id === cur) || QUOTA_COLOR_THEMES[0];
     const btns = document.querySelectorAll('[data-aq-quota-theme-opt]');
     for (let i = 0; i < btns.length; i += 1) {
       const b = btns[i];
@@ -10834,6 +11001,17 @@
       b.classList.toggle('is-active', active);
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+    const cycleBtns = document.querySelectorAll('[data-aq-quota-theme-cycle]');
+    for (let i = 0; i < cycleBtns.length; i += 1) {
+      cycleBtns[i].setAttribute('title', `一键切换配色（当前：${curObj.label}）`);
+    }
+  }
+
+  function cycleQuotaColorThemePref() {
+    const cur = sanitizeClientQuotaColorTheme(state.quotaColorTheme);
+    const idx = QUOTA_COLOR_THEMES.findIndex((t) => t.id === cur);
+    const next = QUOTA_COLOR_THEMES[(idx + 1) % QUOTA_COLOR_THEMES.length] || QUOTA_COLOR_THEMES[0];
+    setQuotaColorThemePref(next.id, { notifyDaemon: true });
   }
 
   function setQuotaColorThemePref(nextTheme, { notifyDaemon = true } = {}) {
@@ -11214,6 +11392,10 @@
       if (state.usageStats.open) {
         renderUsageStatsModal();
       }
+      scheduleKeepAliveDeadlineTimer();
+      if (cleanShow) {
+        void maybeRunKeepAlives();
+      }
     }
     if (notifyDaemon) {
       sendUiPrefsAction({ type: 'set-show-claude-quota', show: cleanShow });
@@ -11275,7 +11457,7 @@
         <div class="aq-ks-toggle-row">
           <div class="aq-ks-toggle-copy">
             <span class="aq-ks-toggle-title">显示 Claude 额度</span>
-            <span class="aq-ks-note">关闭时隐藏配额卡片、参考满额及历史中的 Claude 额度</span>
+            <span class="aq-ks-note">关闭时隐藏全部 Claude 额度并停止其自动与批量唤醒</span>
           </div>
           <button type="button" role="switch" class="aq-ks-switch ${showClaudeQuota ? 'is-on' : ''}" data-aq-ks-claude-quota="1" aria-checked="${showClaudeQuota ? 'true' : 'false'}" aria-label="显示 Claude 额度"><span class="aq-ks-switch-thumb"></span></button>
         </div>
@@ -12754,17 +12936,44 @@
       ? (() => {
           const pct = Math.min(100, Math.max(0, Math.round((ctx.usedTokens / ctx.maxTokens) * 100)));
           const lvl = contextLevelClass(ctx.usedTokens, ctx.maxTokens);
-          return `<div class="aq-ctx-tt-row"><span class="aq-qp-ctx-val"><span class="aq-qp-ctx-strong ${lvl}">${formatContextK(ctx.usedTokens)}</span> / ${formatContextK(ctx.maxTokens)} · ${pct}%</span></div>`;
+          const hasBreakdown =
+            Number.isFinite(ctx.instructionTokens) && Number.isFinite(ctx.conversationTokens);
+          const instPct = hasBreakdown
+            ? Math.min(100, Math.max(0, (ctx.instructionTokens / ctx.maxTokens) * 100))
+            : Math.min(100, Math.max(0, (ctx.usedTokens / ctx.maxTokens) * 100));
+          const convPct = hasBreakdown
+            ? Math.min(Math.max(0, 100 - instPct), Math.max(0, (ctx.conversationTokens / ctx.maxTokens) * 100))
+            : 0;
+          const barHtml = hasBreakdown
+            ? `<div class="aq-ctx-seg aq-ctx-seg-inst" style="width:${instPct.toFixed(2)}%"></div><div class="aq-ctx-seg aq-ctx-seg-conv" style="width:${convPct.toFixed(2)}%"></div>`
+            : `<div class="aq-ctx-seg aq-ctx-seg-inst" style="width:${instPct.toFixed(2)}%"></div>`;
+          const rowsHtml = hasBreakdown
+            ? `<span class="aq-ctx-dot aq-ctx-dot-inst" aria-hidden="true"></span><dt class="aq-ctx-lbl">指令与工具</dt><dd class="aq-ctx-val">${formatContextTokensPrecise(ctx.instructionTokens)}</dd>` +
+              `<span class="aq-ctx-dot aq-ctx-dot-conv" aria-hidden="true"></span><dt class="aq-ctx-lbl">对话内容</dt><dd class="aq-ctx-val">${formatContextTokensPrecise(ctx.conversationTokens)}</dd>` +
+              `<span class="aq-ctx-dot aq-ctx-dot-free" aria-hidden="true"></span><dt class="aq-ctx-lbl">剩余空间</dt><dd class="aq-ctx-val">${formatContextTokensPrecise(ctx.freeTokens)}</dd>`
+            : `<span class="aq-ctx-dot aq-ctx-dot-inst" aria-hidden="true"></span><dt class="aq-ctx-lbl">已使用</dt><dd class="aq-ctx-val">${formatContextTokensPrecise(ctx.usedTokens)}</dd>` +
+              `<span class="aq-ctx-dot aq-ctx-dot-free" aria-hidden="true"></span><dt class="aq-ctx-lbl">剩余空间</dt><dd class="aq-ctx-val">${formatContextTokensPrecise(ctx.freeTokens)}</dd>`;
+          return (
+            `<div class="aq-ctx-panel">` +
+            `<div class="aq-ctx-title">上下文窗口</div>` +
+            `<div class="aq-ctx-summary">` +
+            `<span class="aq-ctx-pct"><span class="aq-ctx-pct-val ${lvl}">${pct}%</span></span>` +
+            `<span class="aq-ctx-total">${formatContextTokensPrecise(ctx.usedTokens)} / ${formatContextTokensPrecise(ctx.maxTokens)} tokens</span>` +
+            `</div>` +
+            `<div class="aq-ctx-bar" role="img" aria-label="上下文窗口已使用 ${pct}%">${barHtml}</div>` +
+            `<dl class="aq-ctx-list">${rowsHtml}</dl>` +
+            `</div>`
+          );
         })()
-      : '<div class="aq-ctx-tt-row"><span class="aq-qp-ctx-val">暂无数据</span></div>';
+      : '<div class="aq-ctx-panel"><div class="aq-ctx-title">上下文窗口</div><div class="aq-ctx-empty">暂无数据</div></div>';
 
     if (tt.__aqLastHtml !== nextHtml) {
       tt.__aqLastHtml = nextHtml;
       tt.innerHTML = nextHtml;
     }
     const rect = chipEl.getBoundingClientRect();
-    const ttW = tt.offsetWidth || 160;
-    const ttH = tt.offsetHeight || 28;
+    const ttW = tt.offsetWidth || 224;
+    const ttH = tt.offsetHeight || 118;
     const left = Math.max(10, Math.min(rect.left + rect.width / 2 - ttW / 2, window.innerWidth - ttW - 12));
     const preferTop = rect.top - ttH - 8;
     const top = preferTop >= 10 ? preferTop : Math.min(window.innerHeight - ttH - 10, rect.bottom + 8);
@@ -12837,7 +13046,7 @@
         clearTimeout(state.quotaTooltipHideTimer);
         state.quotaTooltipHideTimer = null;
       }
-      state.quotaTooltipPinned = true;
+      state.quotaTooltipPinned = false;
       state.quotaTooltipAnchor = anchorEl;
       sendAccountAction({ type: 'list' });
       if (state.updateInfo && state.updateInfo.enabled !== false) {
@@ -16013,7 +16222,7 @@
               <div class="flex items-center gap-1.5">
                 <span id="aq-stg-claude-quota-lbl">显示 Claude 额度</span>
               </div>
-              <span class="text-sm text-muted-foreground whitespace-pre-wrap">关闭时隐藏配额悬浮框、切号副框与账户历史额度中的所有 Claude 相关额度（默认隐藏）。</span>
+              <span class="text-sm text-muted-foreground whitespace-pre-wrap">关闭时隐藏配额悬浮框、切号副框与账户历史额度中的所有 Claude 相关额度，并同步停止其自动与批量唤醒（默认隐藏）。</span>
             </div>
             <div class="shrink-0">
               <button type="button" role="switch" data-aq-stg-claude-quota="1" aria-checked="${isClaudeOn ? 'true' : 'false'}" aria-labelledby="aq-stg-claude-quota-lbl" class="relative inline-flex items-center rounded-full transition-colors duration-200 ease-in-out shrink-0 h-6 w-11 ${isClaudeOn ? 'bg-primary' : 'bg-secondary'} cursor-pointer">
@@ -18933,20 +19142,34 @@
   }
 
   function getSidebarNavElements(sidebar) {
-    if (!sidebar) return { nav: null, primary: null, secondary: [] };
+    if (!sidebar) return { nav: null, primary: null, primarySlot: null, secondary: [] };
     const nav = sidebar.querySelector('[data-testid="sidebar-navigation-items"]');
-    if (!nav) return { nav: null, primary: null, secondary: [] };
-    const primary = nav.querySelector(':scope > [data-testid="new-conversation-button"]');
+    if (!nav) return { nav: null, primary: null, primarySlot: null, secondary: [] };
+    let primary = null;
+    let primarySlot = null;
     const secondary = [];
     const kids = nav.children;
     for (let i = 0; i < kids.length; i++) {
-      const el = kids[i];
-      if (!el || el === primary) continue;
-      if (el.tagName === 'A' || el.tagName === 'BUTTON') {
-        secondary.push(el);
+      const slot = kids[i];
+      if (!slot) continue;
+      const primaryHit =
+        slot.getAttribute('data-testid') === 'new-conversation-button'
+          ? slot
+          : slot.querySelector?.('[data-testid="new-conversation-button"]') || null;
+      if (primaryHit && !primary) {
+        primary = primaryHit;
+        primarySlot = slot;
+        continue;
+      }
+      const control =
+        slot.tagName === 'A' || slot.tagName === 'BUTTON'
+          ? slot
+          : slot.querySelector?.('a, button') || null;
+      if (control) {
+        secondary.push({ slot, control });
       }
     }
-    return { nav, primary, secondary };
+    return { nav, primary, primarySlot, secondary };
   }
 
   function resolveNativeNavItemLabel(el) {
@@ -18992,36 +19215,61 @@
 
   function ensureSidebarInlineNav(sidebar) {
     if (!isInstanceAlive() || !sidebar) return;
-    const { nav, primary, secondary } = getSidebarNavElements(sidebar);
+    const { nav, primary, primarySlot, secondary } = getSidebarNavElements(sidebar);
     if (!nav) return;
-    if (!primary || secondary.length === 0) {
+    if (!primary || !primarySlot || secondary.length === 0) {
       if (nav.hasAttribute('data-aq-nav-inline')) nav.removeAttribute('data-aq-nav-inline');
+      nav.querySelectorAll('[data-aq-nav-slot]').forEach((el) => el.removeAttribute('data-aq-nav-slot'));
+      nav.querySelectorAll('[data-aq-nav-wrap]').forEach((el) => el.removeAttribute('data-aq-nav-wrap'));
+      nav.querySelectorAll('[data-aq-nav-control]').forEach((el) => el.removeAttribute('data-aq-nav-control'));
+      nav.querySelectorAll('[data-aq-nav-active]').forEach((el) => el.removeAttribute('data-aq-nav-active'));
       return;
     }
 
     if (nav.getAttribute('data-aq-nav-inline') !== '1') {
       nav.setAttribute('data-aq-nav-inline', '1');
     }
+    if (primarySlot.getAttribute('data-aq-nav-slot') !== 'primary') {
+      primarySlot.setAttribute('data-aq-nav-slot', 'primary');
+    }
+    if (primarySlot.hasAttribute('data-aq-nav-wrap')) primarySlot.removeAttribute('data-aq-nav-wrap');
+    if (primarySlot.hasAttribute('data-aq-nav-control')) primarySlot.removeAttribute('data-aq-nav-control');
 
     for (let i = 0; i < secondary.length; i++) {
-      const el = secondary[i];
-      const label = resolveNativeNavItemLabel(el);
-      if (label) {
-        if (el.getAttribute('title') !== label) {
-          el.setAttribute('title', label);
-          el.setAttribute('data-aq-nav-title', '1');
+      const { slot, control } = secondary[i];
+      if (slot.getAttribute('data-aq-nav-slot') !== 'secondary') {
+        slot.setAttribute('data-aq-nav-slot', 'secondary');
+      }
+      if (slot !== control) {
+        if (slot.getAttribute('data-aq-nav-wrap') !== '1') {
+          slot.setAttribute('data-aq-nav-wrap', '1');
         }
-        if (el.getAttribute('aria-label') !== label) {
-          el.setAttribute('aria-label', label);
+        if (slot.hasAttribute('data-aq-nav-control')) {
+          slot.removeAttribute('data-aq-nav-control');
+        }
+      } else if (slot.hasAttribute('data-aq-nav-wrap')) {
+        slot.removeAttribute('data-aq-nav-wrap');
+      }
+      if (control.getAttribute('data-aq-nav-control') !== '1') {
+        control.setAttribute('data-aq-nav-control', '1');
+      }
+      const label = resolveNativeNavItemLabel(control);
+      if (label) {
+        if (control.getAttribute('title') !== label) {
+          control.setAttribute('title', label);
+          control.setAttribute('data-aq-nav-title', '1');
+        }
+        if (control.getAttribute('aria-label') !== label) {
+          control.setAttribute('aria-label', label);
         }
       }
-      const active = isNativeSidebarNavItemActive(el);
+      const active = isNativeSidebarNavItemActive(control);
       if (active) {
-        if (el.getAttribute('data-aq-nav-active') !== '1') {
-          el.setAttribute('data-aq-nav-active', '1');
+        if (control.getAttribute('data-aq-nav-active') !== '1') {
+          control.setAttribute('data-aq-nav-active', '1');
         }
-      } else if (el.hasAttribute('data-aq-nav-active')) {
-        el.removeAttribute('data-aq-nav-active');
+      } else if (control.hasAttribute('data-aq-nav-active')) {
+        control.removeAttribute('data-aq-nav-active');
       }
     }
   }
@@ -22076,6 +22324,9 @@
     document.querySelectorAll('[data-testid="sidebar-navigation-items"]').forEach((el) => {
       el.removeAttribute('data-aq-nav-inline');
     });
+    document.querySelectorAll('[data-aq-nav-slot]').forEach((el) => el.removeAttribute('data-aq-nav-slot'));
+    document.querySelectorAll('[data-aq-nav-wrap]').forEach((el) => el.removeAttribute('data-aq-nav-wrap'));
+    document.querySelectorAll('[data-aq-nav-control]').forEach((el) => el.removeAttribute('data-aq-nav-control'));
     document.querySelectorAll('[data-aq-nav-active]').forEach((el) => el.removeAttribute('data-aq-nav-active'));
     document.querySelectorAll('[data-aq-nav-title]').forEach((el) => {
       el.removeAttribute('title');

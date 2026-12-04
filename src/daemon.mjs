@@ -42,6 +42,7 @@ import {
   createBatchKeepAliveStore,
   planBatchKeepAliveRun,
 } from './batch-keepalive.mjs';
+import { isThirdPartyQuotaPoolKey } from './formatting.mjs';
 import { createKeepAliveManager } from './keepalive.mjs';
 import {
   checkConversationDbCompatibility,
@@ -735,12 +736,14 @@ export async function runDaemon({
       : accountSupport.supported
         ? listAccounts(paths.accountsFile, activeEmail)
         : [];
+    const includeClaude = readUiPrefsStore(paths.uiPrefsFile).showClaudeQuota === true;
     const batchSummary = extra.batchSummary || (
       accountSupport.supported
         ? computeBatchEligibleSummary({
             accounts: accountsList,
             activeEmail,
             getKeepAliveState: (email) => keepAliveManager.getState(email),
+            includeClaude,
           })
         : { eligibleCount: 0, hasEnabledSwitch: false, note: accountSupport.reason || '' }
     );
@@ -786,6 +789,7 @@ export async function runDaemon({
       }
       return accountsByEmail.get(key);
     };
+    const includeClaude = readUiPrefsStore(paths.uiPrefsFile).showClaudeQuota === true;
     const resolveSharedSummary = (email, accountsForEmail) => {
       if (extra.batchSummary) return extra.batchSummary;
       if (!accountSupport.supported) {
@@ -799,6 +803,7 @@ export async function runDaemon({
             accounts: accountsForEmail,
             activeEmail: email,
             getKeepAliveState: (acctEmail) => keepAliveManager.getState(acctEmail),
+            includeClaude,
           })
         );
       }
@@ -965,6 +970,7 @@ export async function runDaemon({
     if (type === 'set-show-claude-quota') {
       const store = updateShowClaudeQuotaPref(paths.uiPrefsFile, msg?.show === true);
       await pushUiPrefsToAllSessions({ store });
+      await pushAccountsToAllSessions();
       return;
     }
     if (type === 'set-file-open-default') {
@@ -2253,11 +2259,15 @@ export async function runDaemon({
     }
     if (type === 'claim') {
       const requestId = String(msg?.requestId || '');
-      const res = keepAliveManager.claimTrigger({
-        accountEmail,
-        poolKey: msg?.poolKey,
-        manual: Boolean(msg?.manual),
-      });
+      const claudeVisible = readUiPrefsStore(paths.uiPrefsFile).showClaudeQuota === true;
+      const res =
+        !claudeVisible && isThirdPartyQuotaPoolKey(msg?.poolKey)
+          ? { allowed: false, reason: 'claude_hidden' }
+          : keepAliveManager.claimTrigger({
+              accountEmail,
+              poolKey: msg?.poolKey,
+              manual: Boolean(msg?.manual),
+            });
       if (res.allowed) {
         await pushKeepAliveToAllSessions(accountEmail);
       }
@@ -2641,11 +2651,13 @@ export async function runDaemon({
       }
       const activeEmail = resolveSessionEmail(session, profile?.email || '');
       const accounts = listAccounts(paths.accountsFile, activeEmail);
+      const includeClaude = readUiPrefsStore(paths.uiPrefsFile).showClaudeQuota === true;
       const plan = planBatchKeepAliveRun({
         accounts,
         activeEmail,
         liveProfile: profile,
         getKeepAliveState: (email) => keepAliveManager.getState(email),
+        includeClaude,
       });
       if (!plan.ok) {
         await pushAccountsToSession(session, { activeEmail, error: plan.error });

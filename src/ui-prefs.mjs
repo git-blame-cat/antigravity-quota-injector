@@ -41,10 +41,10 @@ export const VALID_FILE_OPEN_DEFAULTS = new Set([
 export const DEFAULT_QUOTA_COLOR_THEME = 'native';
 export const VALID_QUOTA_COLOR_THEMES = new Set([
   'native',
+  'native-soft',
+  'native-champagne',
+  'native-smoke',
   'macos',
-  'slate-rose',
-  'morandi',
-  'mono-crit',
 ]);
 const UUID_RE = /^[0-9a-f-]{36}$/i;
 const MAX_SAVED_DETACHED_BOUNDS = 48;

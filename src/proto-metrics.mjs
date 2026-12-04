@@ -64,6 +64,55 @@ export function parseProto(buf) {
 }
 
 /**
+ * Decode all length-delimited values for a repeated protobuf field number.
+ */
+function parseProtoRepeatedBytes(buf, targetFieldNum) {
+  const out = [];
+  if (!(buf instanceof Uint8Array) || buf.length === 0) return out;
+  let i = 0;
+  const readVarint = () => {
+    let val = 0n;
+    let shift = 0n;
+    while (i < buf.length) {
+      const b = buf[i++];
+      val |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) {
+        return val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : Number.MAX_SAFE_INTEGER;
+      }
+      shift += 7n;
+      if (shift > 63n) return null;
+    }
+    return null;
+  };
+  while (i < buf.length) {
+    const tag = readVarint();
+    if (tag === null) break;
+    const fieldNum = tag >>> 3;
+    const wireType = tag & 7;
+    if (fieldNum === 0) break;
+    if (wireType === 0) {
+      if (readVarint() === null) break;
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) break;
+      i += 8;
+    } else if (wireType === 2) {
+      const len = readVarint();
+      if (len === null || len < 0 || i + len > buf.length) break;
+      if (fieldNum === targetFieldNum) {
+        out.push(buf.subarray(i, i + len));
+      }
+      i += len;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) break;
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+/**
  * Decode packed varint integers from a length-delimited protobuf field.
  */
 export function readPackedVarints(buf) {
@@ -177,6 +226,24 @@ export function parseGenMetadataRow(row) {
   const ttft = Number(ttftMap.get(1) || 0) + Number(ttftMap.get(2) || 0) / 1e9;
   const stream = Number(streamMap.get(1) || 0) + Number(streamMap.get(2) || 0) / 1e9;
   const maxCtx = Number(ctxWin.get(4) || 0);
+  let ctxInstructionTokens = 0;
+  let ctxConversationTokens = 0;
+  const tokenSummaryRaw = ctxWin.get(3);
+  if (tokenSummaryRaw instanceof Uint8Array && tokenSummaryRaw.length > 0) {
+    const groupBlobs = parseProtoRepeatedBytes(tokenSummaryRaw, 1);
+    for (let i = 0; i < groupBlobs.length; i++) {
+      const g = parseProto(groupBlobs[i]);
+      const gType = Number(g.get(2) || 0);
+      const gTokens = Number(g.get(4) || 0);
+      if (!(gTokens > 0)) continue;
+      // TokenType.CHAT_MESSAGES = 7; all other top-level groups belong to instructions & tools.
+      if (gType === 7) {
+        ctxConversationTokens += gTokens;
+      } else {
+        ctxInstructionTokens += gTokens;
+      }
+    }
+  }
   const model = readUtf8(chat.get(19)).trim();
   const modelLabel = readUtf8(chat.get(21)).trim();
 
@@ -191,6 +258,8 @@ export function parseGenMetadataRow(row) {
     thinkTok,
     respTok,
     maxCtx,
+    ctxInstructionTokens,
+    ctxConversationTokens,
     ttft: Number.isFinite(ttft) && ttft >= 0 ? ttft : 0,
     stream: Number.isFinite(stream) && stream >= 0 ? stream : 0,
   };
@@ -232,6 +301,22 @@ export function getDbSignature(dbPath) {
 
 const parseMetaByResult = new WeakMap();
 
+function buildLatestContextFromTurn(turn) {
+  if (!turn || !(turn.contextTokens > 0)) return null;
+  const usedTokens = turn.contextTokens;
+  const maxTokens = turn.maxContextTokens > 0 ? turn.maxContextTokens : 256000;
+  const out = { usedTokens, maxTokens };
+  const rawInst = Number(turn.contextInstructionTokens || 0);
+  const rawChat = Number(turn.contextConversationTokens || 0);
+  const rawSum = rawInst + rawChat;
+  if (rawSum > 0) {
+    const instructionTokens = Math.min(usedTokens, Math.max(0, Math.round((usedTokens * rawInst) / rawSum)));
+    out.instructionTokens = instructionTokens;
+    out.conversationTokens = Math.max(0, usedTokens - instructionTokens);
+  }
+  return out;
+}
+
 function aggregateTurnSlice({
   userStepIndices,
   turnIndexOffset = 0,
@@ -272,6 +357,8 @@ function aggregateTurnSlice({
     cumulativeTotalTokens: 0,
     contextTokens: 0,
     maxContextTokens: 0,
+    contextInstructionTokens: 0,
+    contextConversationTokens: 0,
     ttftTotalMs: 0,
     ttftSamples: 0,
     streamDurationMs: 0,
@@ -348,6 +435,10 @@ function aggregateTurnSlice({
     turn.totalTokens += callInput + parsed.outTok;
     turn.contextTokens = callInput;
     if (parsed.maxCtx > 0) turn.maxContextTokens = parsed.maxCtx;
+    if ((parsed.ctxInstructionTokens || 0) + (parsed.ctxConversationTokens || 0) > 0) {
+      turn.contextInstructionTokens = parsed.ctxInstructionTokens || 0;
+      turn.contextConversationTokens = parsed.ctxConversationTokens || 0;
+    }
 
     const segModel = parsed.model || '';
     const segLabel = parsed.modelLabel || '';
@@ -426,10 +517,7 @@ function aggregateTurnSlice({
     turn.cumulativeTotalTokens = runningCumulative;
     if (turn.totalTokens > 0) hasAnyUsage = true;
     if (turn.contextTokens > 0) {
-      latestContext = {
-        usedTokens: turn.contextTokens,
-        maxTokens: turn.maxContextTokens > 0 ? turn.maxContextTokens : 256000,
-      };
+      latestContext = buildLatestContextFromTurn(turn);
     }
     if (turn.ttftSamples > 0) {
       turn.firstTokenLatencyMs = turn.ttftTotalMs / turn.ttftSamples;
@@ -476,10 +564,7 @@ function buildFrozenTurnMeta(db, allUserIndices, turns, maxFrozenGenIdxHint = -1
     const t = frozenTurns[i];
     if (t.totalTokens > 0) frozenHasUsage = true;
     if (t.contextTokens > 0) {
-      frozenLatestContext = {
-        usedTokens: t.contextTokens,
-        maxTokens: t.maxContextTokens > 0 ? t.maxContextTokens : 256000,
-      };
+      frozenLatestContext = buildLatestContextFromTurn(t);
     }
   }
   return {
