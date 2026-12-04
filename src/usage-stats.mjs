@@ -11,14 +11,32 @@ const FULL_START_THRESHOLD = 0.995;
 const DEPLETED_THRESHOLD = 0.015;
 const MIN_EST_DELTA_FRAC_5H = 0.1;
 const MIN_EST_DELTA_FRAC_WEEKLY = 0.05;
+const ZERO_LOCAL_DROP_THRESH_5H = 0.03;
+const ZERO_LOCAL_DROP_THRESH_WEEKLY = 0.015;
+const BYPASS_DROP_THRESH_5H = 0.05;
+const BYPASS_DROP_THRESH_WEEKLY = 0.03;
+const MIN_BYPASS_LOCAL_TOKENS = 50_000;
+const MIN_BYPASS_RATE_RATIO = 0.25;
+const FLUSH_GRACE_MS = 30_000;
+const SPAN_MERGE_GAP_MS = 5 * 60 * 1000;
+const SPAN_EDGE_TOLERANCE_MS = 15_000;
+const EVENT_HEARTBEAT_MS = 30 * 60 * 1000;
+const EVENT_RETENTION_MS = 95 * 24 * 3600 * 1000;
+const FREEZE_EXPIRED_AFTER_MS = 14 * 24 * 3600 * 1000;
+const DELETED_DB_RETENTION_MS = 30 * 24 * 3600 * 1000;
 const DRIFT_MIN_DELTA_FRAC = 0.15;
+const DRIFT_COST_RATIO_THRESHOLD = 0.25;
+const MAX_HISTORY_PER_ACCOUNT = 240;
+const FILE_CACHE_VERSION = 2;
+const STORE_VERSION = 2;
 
 function minEstDeltaForWindow(win) {
   return win === 'weekly' ? MIN_EST_DELTA_FRAC_WEEKLY : MIN_EST_DELTA_FRAC_5H;
 }
-const DRIFT_COST_RATIO_THRESHOLD = 0.25;
-const MAX_HISTORY_PER_ACCOUNT = 240;
-const RECENT_SEED_WINDOW_MS = 30 * 60 * 1000;
+
+function windowDurationMs(win) {
+  return win === 'weekly' ? 7 * 24 * 3600 * 1000 : 5 * 3600 * 1000;
+}
 
 function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase();
@@ -31,6 +49,18 @@ function normalizeWindow(bucket) {
   if (win === '5h' || id.endsWith('-5h') || /5\s*h|five\s*hour/.test(name)) return '5h';
   if (win === 'weekly' || id.endsWith('-weekly') || /weekly|周/.test(name)) return 'weekly';
   return '';
+}
+
+function sameResetTs(a, b) {
+  const ta = Number(a) || 0;
+  const tb = Number(b) || 0;
+  return ta > 0 && tb > 0 && Math.abs(ta - tb) <= RESET_MATCH_TOLERANCE_MS;
+}
+
+function plansCompatible(a, b) {
+  const pa = String(a || '').trim();
+  const pb = String(b || '').trim();
+  return !pa || !pb || pa === pb;
 }
 
 export function classifyPoolKeyFromGroup(group) {
@@ -118,20 +148,6 @@ function writeJsonAtomicSync(filePath, data) {
   } catch {}
 }
 
-function emptyUsageTotals() {
-  return {
-    usd: 0,
-    tokens: 0,
-    inputTokens: 0,
-    uncachedInputTokens: 0,
-    cachedInputTokens: 0,
-    outputTokens: 0,
-    thinkingTokens: 0,
-    turns: 0,
-    calls: 0,
-  };
-}
-
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -208,7 +224,6 @@ function buildTimeBuckets(startMs, endMs, preset) {
   }
 
   if (spanMs <= 45 * 24 * 3600 * 1000) {
-    const step = 24 * 3600 * 1000;
     let t = startOfLocalDay(startMs);
     while (t <= endMs) {
       const d = new Date(t);
@@ -271,6 +286,566 @@ function buildTimeBuckets(startMs, endMs, preset) {
   return buckets;
 }
 
+/**
+ * Check whether timestamp `tsMs` falls inside any span belonging to `normEmail`
+ * (using binary search on chronologically sorted accountSpans).
+ */
+function timestampOwnedByAccount(tsMs, normEmail, accountSpans) {
+  if (!(tsMs > 0) || !normEmail || !Array.isArray(accountSpans) || accountSpans.length === 0) {
+    return false;
+  }
+  // Binary search for the last span with startTs - tolerance <= tsMs
+  let lo = 0;
+  let hi = accountSpans.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((Number(accountSpans[mid].startTs) || 0) - SPAN_EDGE_TOLERANCE_MS <= tsMs) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  for (let i = candidate; i >= 0 && i >= candidate - 2; i--) {
+    const sp = accountSpans[i];
+    if (!sp) continue;
+    if (
+      tsMs >= (Number(sp.startTs) || 0) - SPAN_EDGE_TOLERANCE_MS &&
+      tsMs <= (Number(sp.endTs) || 0) + SPAN_EDGE_TOLERANCE_MS
+    ) {
+      if (sp.email === normEmail) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Sum local pool records inside [startMs, endMs] using binary search on ts-sorted records.
+ */
+function sumRecordsInRange(sortedRecs, startMs, endMs) {
+  const out = {
+    usd: 0,
+    tokens: 0,
+    inputTokens: 0,
+    uncachedInputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    calls: 0,
+    turns: 0,
+  };
+  if (!Array.isArray(sortedRecs) || sortedRecs.length === 0 || endMs < startMs) return out;
+
+  // Lower bound for tsMs >= startMs
+  let lo = 0;
+  let hi = sortedRecs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedRecs[mid].tsMs < startMs) lo = mid + 1;
+    else hi = mid;
+  }
+
+  let turnKeys = null;
+  for (let i = lo; i < sortedRecs.length; i++) {
+    const r = sortedRecs[i];
+    if (r.tsMs > endMs) break;
+    out.usd += r.usd;
+    out.tokens += r.tokens;
+    out.inputTokens += r.inputTokens;
+    out.uncachedInputTokens += r.uncachedInputTokens;
+    out.cachedInputTokens += r.cachedInputTokens;
+    out.outputTokens += r.outputTokens;
+    out.thinkingTokens += r.thinkingTokens;
+    out.calls += r.calls;
+    if (r.turnKey) {
+      if (!turnKeys) turnKeys = new Set();
+      turnKeys.add(r.turnKey);
+    }
+  }
+  if (turnKeys) out.turns = turnKeys.size;
+  return out;
+}
+
+/**
+ * Pure, deterministic projection of quota cycles for one account from immutable facts:
+ *   (acct.events, accountSpans, localDbRecords, priceRecordFn, legacyHistory) -> { activeByKey, history }
+ *
+ * Zero mutable state machine, zero timers, zero split-cycle drift.
+ */
+export function projectAccountCycles({
+  acct,
+  normEmail,
+  accountSpans = [],
+  allRecords = [],
+  priceRecordFn,
+  nowMs = Date.now(),
+}) {
+  const activeByKey = {};
+  const projectedHistory = [];
+  if (!acct || typeof acct !== 'object') {
+    return { activeByKey, history: projectedHistory };
+  }
+
+  const deletedSet = new Set(Array.isArray(acct.deletedIds) ? acct.deletedIds : []);
+  const legacyList = (Array.isArray(acct.legacyHistory) ? acct.legacyHistory : []).filter(
+    (h) => h && !deletedSet.has(h.id)
+  );
+  const events = Array.isArray(acct.events) ? acct.events : [];
+  if (events.length === 0) {
+    return {
+      activeByKey,
+      history: [...legacyList].sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0)),
+    };
+  }
+
+  // 1. Pre-index local DB records belonging to this account by poolKey (sorted by tsMs ASC)
+  const knownPoolsSet = new Set(Array.isArray(acct.knownPools) ? acct.knownPools : []);
+  const poolRecsMap = new Map();
+  for (let i = 0; i < allRecords.length; i++) {
+    const item = allRecords[i];
+    const tsMs = Number(item.tsMs) || 0;
+    if (!(tsMs > 0)) continue;
+    if (!timestampOwnedByAccount(tsMs, normEmail, accountSpans)) continue;
+    const poolKey = classifyPoolKeyFromModel(item.model, item.modelLabel, knownPoolsSet);
+    const uncached = Number(item.uncachedIn) || 0;
+    const cached = Number(item.cachedIn) || 0;
+    const out = Number(item.out) || 0;
+    const think = Number(item.think) || 0;
+    const inputTokens = uncached + cached;
+    const tokens = inputTokens + out;
+    if (tokens <= 0) continue;
+    const cost = priceRecordFn ? priceRecordFn(item) : { usd: 0 };
+    let list = poolRecsMap.get(poolKey);
+    if (!list) {
+      list = [];
+      poolRecsMap.set(poolKey, list);
+    }
+    list.push({
+      tsMs,
+      usd: Number(cost?.usd) || 0,
+      tokens,
+      inputTokens,
+      uncachedInputTokens: uncached,
+      cachedInputTokens: cached,
+      outputTokens: out,
+      thinkingTokens: think,
+      calls: Number(item.calls) || 0,
+      turnKey: item.turnIdx >= 0 && item.fileName ? `${item.fileName}#${item.turnIdx}` : '',
+    });
+  }
+  for (const list of poolRecsMap.values()) {
+    list.sort((a, b) => a.tsMs - b.tsMs);
+  }
+
+  // 2. Group events by (poolKey, window)
+  const eventsByKey = new Map();
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (!e || !e.poolKey || !e.window) continue;
+    const k = `${e.poolKey}::${e.window}`;
+    let list = eventsByKey.get(k);
+    if (!list) {
+      list = [];
+      eventsByKey.set(k, list);
+    }
+    list.push(e);
+  }
+
+  // Track baseline fullUsd per (poolKey, window, planName) from legacy records first
+  const baselineFullUsdByKey = new Map();
+  const recordBaseline = (poolKey, win, planName, fullUsd) => {
+    if (!(fullUsd > 0)) return;
+    const k = `${poolKey}::${win}::${String(planName || '').trim()}`;
+    if (!baselineFullUsdByKey.has(k)) {
+      baselineFullUsdByKey.set(k, fullUsd);
+    }
+  };
+  for (let i = 0; i < legacyList.length; i++) {
+    const h = legacyList[i];
+    if (h.mode === 'actual' && !h.incomplete && Number(h.fullUsd) > 0) {
+      recordBaseline(h.poolKey, h.window, h.planName, Number(h.fullUsd));
+    }
+  }
+  for (let i = 0; i < legacyList.length; i++) {
+    const h = legacyList[i];
+    if (!h.incomplete && Number(h.deltaFrac) >= minEstDeltaForWindow(h.window) && Number(h.fullUsd) > 0) {
+      recordBaseline(h.poolKey, h.window, h.planName, Number(h.fullUsd));
+    }
+  }
+
+  const emittedCycleKeys = new Set();
+
+  for (const [cycleKey, rawEvents] of eventsByKey.entries()) {
+    const [poolKey, win] = cycleKey.split('::');
+    const sortedEvents = [...rawEvents].sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+    const poolRecs = poolRecsMap.get(poolKey) || [];
+    const winDurMs = windowDurationMs(win);
+
+    // 2a. Cluster events with resetTs > 0 by resetTs (±10 min) and compatible planName
+    const clusters = [];
+    for (let i = 0; i < sortedEvents.length; i++) {
+      const e = sortedEvents[i];
+      const rTs = Number(e.resetTs) || 0;
+      if (!(rTs > 0)) continue;
+      let match = null;
+      for (let j = clusters.length - 1; j >= 0; j--) {
+        const c = clusters[j];
+        if (sameResetTs(c.resetTs, rTs) && plansCompatible(c.planName, e.planName)) {
+          match = c;
+          break;
+        }
+      }
+      if (!match) {
+        match = {
+          resetTs: rTs,
+          planName: String(e.planName || '').trim(),
+          groupName: e.groupName || shortPoolDisplayName(poolKey),
+          events: [],
+        };
+        clusters.push(match);
+      }
+      if (!match.planName && e.planName) match.planName = String(e.planName).trim();
+      if (e.groupName) match.groupName = e.groupName;
+      match.events.push(e);
+    }
+
+    // Separate real clusters (observed < 99.5%) from waiting-full / glitch-only clusters
+    clusters.sort((a, b) => a.resetTs - b.resetTs);
+
+    const realClusters = [];
+    let latestWaitingCluster = null;
+    for (let i = 0; i < clusters.length; i++) {
+      const c = clusters[i];
+      let minF = 1;
+      for (let j = 0; j < c.events.length; j++) {
+        if (c.events[j].frac < minF) minF = c.events[j].frac;
+      }
+      c.minObservedFrac = minF;
+      if (minF < FULL_START_THRESHOLD) {
+        realClusters.push(c);
+      } else if (c.resetTs > nowMs - 60_000) {
+        latestWaitingCluster = c;
+      }
+    }
+
+    // Build projected cycle for each real cluster chronologically
+    let prevRealResetTs = 0;
+    let latestActiveCandidate = null;
+
+    for (let ci = 0; ci < realClusters.length; ci++) {
+      const c = realClusters[ci];
+      const evs = c.events;
+      const firstEvt = evs[0];
+      const lastEvt = evs[evs.length - 1];
+      const windowBornTs = c.resetTs - winDurMs;
+      const effPlan = c.planName || String(acct.planName || '').trim();
+
+      // Check if this cycle was observed at 100% right at/before start
+      let hasFullWitness = firstEvt.frac >= FULL_START_THRESHOLD;
+      if (!hasFullWitness) {
+        const witnessMinTs = Math.max(prevRealResetTs, windowBornTs - 35 * 60_000);
+        for (let k = sortedEvents.length - 1; k >= 0; k--) {
+          const we = sortedEvents[k];
+          if (we.ts >= firstEvt.ts) continue;
+          if (we.ts < witnessMinTs) break;
+          if (
+            we.frac >= FULL_START_THRESHOLD &&
+            (we.resetTs === 0 || we.resetTs <= c.resetTs + RESET_MATCH_TOLERANCE_MS)
+          ) {
+            hasFullWitness = true;
+            break;
+          }
+          // If an intermediate non-full event of THIS same cluster appeared, stop
+          if (sameResetTs(we.resetTs, c.resetTs) && we.frac < FULL_START_THRESHOLD) break;
+        }
+      }
+
+      const startFrac = hasFullWitness ? Math.max(firstEvt.frac, 1.0) : firstEvt.frac;
+      const startedFromFull = startFrac >= FULL_START_THRESHOLD;
+      const startBound = startedFromFull
+        ? Math.max(prevRealResetTs, windowBornTs - 60_000)
+        : Math.max(prevRealResetTs, firstEvt.ts - FLUSH_GRACE_MS);
+
+      // Walk events to find minFrac and firstDepletedTs
+      let minFrac = startFrac;
+      let firstDepletedTs = 0;
+      for (let j = 0; j < evs.length; j++) {
+        const f = Number(evs[j].frac);
+        if (f < minFrac) minFrac = f;
+        if (!firstDepletedTs && f < DEPLETED_THRESHOLD) {
+          firstDepletedTs = Number(evs[j].ts) || 0;
+        }
+      }
+
+      const endBound =
+        firstDepletedTs > 0
+          ? firstDepletedTs + FLUSH_GRACE_MS
+          : Math.min((Number(lastEvt.ts) || nowMs) + FLUSH_GRACE_MS, c.resetTs);
+
+      // Sum local DB records strictly inside [startBound, endBound]
+      const totals = sumRecordsInRange(poolRecs, startBound, endBound);
+      const deltaFrac = Math.max(0, startFrac - minFrac);
+
+      // Pure timeline completeness check (cumulative untracked drop + scale-invariant ping/bypass guard)
+      let incomplete = false;
+      const zeroThresh = win === 'weekly' ? ZERO_LOCAL_DROP_THRESH_WEEKLY : ZERO_LOCAL_DROP_THRESH_5H;
+      const bypassThresh = win === 'weekly' ? BYPASS_DROP_THRESH_WEEKLY : BYPASS_DROP_THRESH_5H;
+      const baselineKey = `${poolKey}::${win}::${effPlan}`;
+      const baselineFullUsd = baselineFullUsdByKey.get(baselineKey) || 0;
+
+      let anchorFrac = startFrac;
+      let consumedTokens = 0;
+      let consumedUsd = 0;
+      const frontierEndTs = firstDepletedTs || Number(lastEvt.ts) || nowMs;
+
+      for (let j = 0; j < evs.length; j++) {
+        const e = evs[j];
+        const eTs = Number(e.ts) || 0;
+        if (eTs > frontierEndTs) break;
+        const f = Number(e.frac);
+        if (f >= anchorFrac - 0.0005) continue;
+
+        const drop = anchorFrac - f;
+        const cumStrict = sumRecordsInRange(poolRecs, startBound, eTs);
+        const strictSegTokens = Math.max(0, cumStrict.tokens - consumedTokens);
+        const strictSegUsd = Math.max(0, cumStrict.usd - consumedUsd);
+
+        let segTokens = strictSegTokens;
+        let segUsd = strictSegUsd;
+        let usedGrace = false;
+        let cumWithGrace = null;
+        if (segTokens <= 0) {
+          cumWithGrace = sumRecordsInRange(poolRecs, startBound, eTs + FLUSH_GRACE_MS);
+          segTokens = Math.max(0, cumWithGrace.tokens - consumedTokens);
+          segUsd = Math.max(0, cumWithGrace.usd - consumedUsd);
+          usedGrace = segTokens > 0;
+        }
+
+        const settled = eTs < (Number(lastEvt.ts) || 0) || nowMs - eTs >= FLUSH_GRACE_MS;
+
+        if (segTokens > 0) {
+          if (drop > bypassThresh && settled) {
+            const tooFewTokens = segTokens < MIN_BYPASS_LOCAL_TOKENS;
+            const tooCheapVsBaseline =
+              baselineFullUsd > 0 && segUsd / drop < baselineFullUsd * MIN_BYPASS_RATE_RATIO;
+            if (tooFewTokens || tooCheapVsBaseline) {
+              incomplete = true;
+              break;
+            }
+          }
+          consumedTokens = usedGrace ? cumWithGrace.tokens : cumStrict.tokens;
+          consumedUsd = usedGrace ? cumWithGrace.usd : cumStrict.usd;
+          anchorFrac = f;
+        } else {
+          // Do NOT advance anchorFrac on zero local tokens so slow multi-poll drips accumulate
+          if (drop > zeroThresh && settled) {
+            incomplete = true;
+            break;
+          }
+        }
+      }
+
+      const id = `v2:${poolKey}:${win}:${Math.round(c.resetTs / 600_000)}`;
+      const isActual = Boolean(
+        startedFromFull &&
+          !incomplete &&
+          minFrac < DEPLETED_THRESHOLD &&
+          totals.tokens > 0 &&
+          totals.usd > 0
+      );
+      const fullUsd = isActual ? totals.usd : deltaFrac > 0 ? totals.usd / deltaFrac : 0;
+      const fullTokens = isActual ? totals.tokens : deltaFrac > 0 ? Math.round(totals.tokens / deltaFrac) : 0;
+
+      if (!incomplete && (isActual || deltaFrac >= minEstDeltaForWindow(win)) && fullUsd > 0) {
+        recordBaseline(poolKey, win, effPlan, fullUsd);
+      }
+
+      const isUnexpired = c.resetTs > nowMs - 60_000;
+      const cycleObj = {
+        id,
+        email: acct.email || normEmail,
+        poolKey,
+        groupName: c.groupName || shortPoolDisplayName(poolKey),
+        window: win,
+        planName: effPlan,
+        resetTs: c.resetTs,
+        firstSeenAt: startedFromFull ? Math.max(prevRealResetTs, windowBornTs) : Number(firstEvt.ts) || nowMs,
+        lastSeenAt: Number(lastEvt.ts) || nowMs,
+        startTs: startedFromFull ? Math.max(prevRealResetTs, windowBornTs) : Number(firstEvt.ts) || nowMs,
+        endTs: firstDepletedTs || Number(lastEvt.ts) || nowMs,
+        startFrac,
+        lastFrac: Number(lastEvt.frac),
+        minFrac,
+        endFrac: minFrac,
+        deltaFrac,
+        startedFromFull,
+        completedFull: isActual,
+        completedAt: isActual ? firstDepletedTs || Number(lastEvt.ts) || nowMs : 0,
+        mode: isActual ? 'actual' : 'est',
+        incomplete,
+        usedUsd: totals.usd,
+        fullUsd: Number.isFinite(fullUsd) ? fullUsd : 0,
+        usedTokens: totals.tokens,
+        fullTokens: Number.isFinite(fullTokens) ? fullTokens : 0,
+        inputTokens: totals.inputTokens,
+        uncachedInputTokens: totals.uncachedInputTokens,
+        cachedInputTokens: totals.cachedInputTokens,
+        outputTokens: totals.outputTokens,
+        thinkingTokens: totals.thinkingTokens,
+        turns: totals.turns,
+        calls: totals.calls,
+      };
+
+      if (isUnexpired) {
+        latestActiveCandidate = cycleObj;
+      }
+
+      // Skip emitting into history if user deleted it OR if legacyHistory already holds an actual record for this exact resetTs
+      const hasLegacySameReset = legacyList.some(
+        (h) => h.poolKey === poolKey && h.window === win && sameResetTs(h.resetTs, c.resetTs)
+      );
+      if (
+        !deletedSet.has(id) &&
+        !hasLegacySameReset &&
+        (isActual || (!isUnexpired && !incomplete && deltaFrac >= minEstDeltaForWindow(win) && totals.tokens > 0 && totals.usd > 0))
+      ) {
+        projectedHistory.push(cycleObj);
+        emittedCycleKeys.add(`${poolKey}::${win}::${Math.round(c.resetTs / 600_000)}`);
+      }
+
+      prevRealResetTs = c.resetTs;
+    }
+
+    if (latestActiveCandidate) {
+      activeByKey[cycleKey] = latestActiveCandidate;
+    } else if (latestWaitingCluster) {
+      const lastEvt = latestWaitingCluster.events[latestWaitingCluster.events.length - 1];
+      activeByKey[cycleKey] = {
+        id: `v2:${poolKey}:${win}:${Math.round(latestWaitingCluster.resetTs / 600_000)}`,
+        email: acct.email || normEmail,
+        poolKey,
+        groupName: latestWaitingCluster.groupName || shortPoolDisplayName(poolKey),
+        window: win,
+        planName: latestWaitingCluster.planName || String(acct.planName || '').trim(),
+        resetTs: latestWaitingCluster.resetTs,
+        firstSeenAt: Number(latestWaitingCluster.events[0]?.ts) || nowMs,
+        lastSeenAt: Number(lastEvt?.ts) || nowMs,
+        startFrac: 1,
+        lastFrac: Number(lastEvt?.frac ?? 1),
+        minFrac: 1,
+        deltaFrac: 0,
+        startedFromFull: true,
+        completedFull: false,
+        completedAt: 0,
+        incomplete: false,
+        usedUsd: 0,
+        usedTokens: 0,
+        inputTokens: 0,
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        turns: 0,
+        calls: 0,
+      };
+    }
+  }
+
+  // Merge projected history with read-only legacyHistory (deduplicated by id)
+  const seenIds = new Set(projectedHistory.map((h) => h.id));
+  const combinedHistory = [...projectedHistory];
+  for (let i = 0; i < legacyList.length; i++) {
+    const h = legacyList[i];
+    if (!h || seenIds.has(h.id)) continue;
+    seenIds.add(h.id);
+    combinedHistory.push(h);
+  }
+  combinedHistory.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
+
+  return { activeByKey, history: combinedHistory };
+}
+
+/**
+ * Migrate legacy v1 quota-history.json into clean v2 event-sourced store without losing any history.
+ */
+function migrateV1ToV2Store(raw, nowMs = Date.now()) {
+  const accounts = {};
+  for (const [normKey, oldAcct] of Object.entries(raw?.accounts || {})) {
+    if (!oldAcct || typeof oldAcct !== 'object') continue;
+    const norm = normalizeEmail(oldAcct.email || normKey);
+    const legacyHistory = Array.isArray(oldAcct.history) ? [...oldAcct.history] : [];
+    const seenIds = new Set(legacyHistory.map((h) => h?.id).filter(Boolean));
+
+    // Preserve any qualifying non-incomplete active v1 cycles as legacy snapshots so nothing vanishes on upgrade
+    for (const cycle of Object.values(oldAcct.activeCycles || {})) {
+      if (!cycle || seenIds.has(cycle.id)) continue;
+      if (cycle.incomplete) continue;
+      const deltaFrac = Math.max(0, (Number(cycle.startFrac) || 0) - (Number(cycle.minFrac) || 0));
+      const usedTokens = Number(cycle.usedTokens) || 0;
+      const usedUsd = Number(cycle.usedUsd) || 0;
+      const isActual = Boolean(
+        cycle.completedFull && cycle.startedFromFull && !cycle.incomplete && usedTokens > 0 && usedUsd > 0
+      );
+      if (!isActual && (usedTokens <= 0 || usedUsd <= 0 || deltaFrac < minEstDeltaForWindow(cycle.window))) {
+        continue;
+      }
+      const fullUsd = isActual ? usedUsd : usedUsd / deltaFrac;
+      const fullTokens = isActual ? usedTokens : Math.round(usedTokens / deltaFrac);
+      if (!Number.isFinite(fullUsd) || fullUsd <= 0 || !Number.isFinite(fullTokens) || fullTokens <= 0) continue;
+      legacyHistory.unshift({
+        id: cycle.id,
+        email: oldAcct.email || norm,
+        poolKey: cycle.poolKey,
+        groupName: cycle.groupName || shortPoolDisplayName(cycle.poolKey),
+        window: cycle.window,
+        planName: cycle.planName || oldAcct.planName || '',
+        startTs: cycle.firstSeenAt || nowMs,
+        endTs: cycle.completedAt || cycle.lastSeenAt || nowMs,
+        resetTs: cycle.resetTs || 0,
+        startFrac: Number(cycle.startFrac) || 0,
+        endFrac: Number(cycle.minFrac) || 0,
+        deltaFrac,
+        mode: isActual ? 'actual' : 'est',
+        incomplete: false,
+        usedUsd,
+        fullUsd,
+        usedTokens,
+        fullTokens,
+        inputTokens: Number(cycle.inputTokens) || 0,
+        uncachedInputTokens: Number(cycle.uncachedInputTokens) || 0,
+        cachedInputTokens: Number(cycle.cachedInputTokens) || 0,
+        outputTokens: Number(cycle.outputTokens) || 0,
+        thinkingTokens: Number(cycle.thinkingTokens) || 0,
+        turns: Number(cycle.turns) || 0,
+        calls: Number(cycle.calls) || 0,
+      });
+      seenIds.add(cycle.id);
+    }
+
+    legacyHistory.sort((a, b) => (Number(b?.endTs) || 0) - (Number(a?.endTs) || 0));
+    if (legacyHistory.length > MAX_HISTORY_PER_ACCOUNT) {
+      legacyHistory.length = MAX_HISTORY_PER_ACCOUNT;
+    }
+
+    accounts[norm] = {
+      email: String(oldAcct.email || norm).trim(),
+      planName: String(oldAcct.planName || '').trim(),
+      knownPools: Array.isArray(oldAcct.knownPools) ? [...oldAcct.knownPools] : [],
+      events: [],
+      legacyHistory,
+      deletedIds: [],
+    };
+  }
+
+  return {
+    version: STORE_VERSION,
+    updatedAt: nowMs,
+    accountSpans: [],
+    accounts,
+  };
+}
+
 export function createUsageStatsManager({
   stateDir,
   conversationsDir,
@@ -280,10 +855,15 @@ export function createUsageStatsManager({
   const cachePath = stateDir ? path.join(stateDir, 'usage-stats-cache.json') : '';
   const historyPath = stateDir ? path.join(stateDir, 'quota-history.json') : '';
 
-  // Persistent cache of per-DB lightweight records: filename -> { sig, records }
+  // Persistent cache of per-DB minute-bucketed usage records: filename -> { sig, records, deletedAt? }
   const savedCache = readJsonSyncSafe(cachePath);
   const fileCache = new Map();
-  if (savedCache && savedCache.version === 1 && savedCache.files && typeof savedCache.files === 'object') {
+  if (
+    savedCache &&
+    savedCache.version === FILE_CACHE_VERSION &&
+    savedCache.files &&
+    typeof savedCache.files === 'object'
+  ) {
     for (const [name, entry] of Object.entries(savedCache.files)) {
       if (entry && typeof entry.sig === 'string' && Array.isArray(entry.records)) {
         fileCache.set(name, entry);
@@ -291,64 +871,111 @@ export function createUsageStatsManager({
     }
   }
 
-  // Persistent account quota cycle history store
+  // Event-sourced quota ledger store (auto-migrates v1 -> v2 on load)
   const savedHistory = readJsonSyncSafe(historyPath);
-  const historyStore =
-    savedHistory && savedHistory.version === 1 && savedHistory.accounts && typeof savedHistory.accounts === 'object'
-      ? savedHistory
-      : { version: 1, updatedAt: Date.now(), accounts: {} };
+  let historyStore;
+  let migratedOnLoad = false;
+  if (
+    savedHistory &&
+    savedHistory.version === STORE_VERSION &&
+    savedHistory.accounts &&
+    typeof savedHistory.accounts === 'object'
+  ) {
+    historyStore = savedHistory;
+    if (!Array.isArray(historyStore.accountSpans)) historyStore.accountSpans = [];
+  } else if (
+    savedHistory &&
+    savedHistory.version === 1 &&
+    savedHistory.accounts &&
+    typeof savedHistory.accounts === 'object'
+  ) {
+    historyStore = migrateV1ToV2Store(savedHistory, Date.now());
+    migratedOnLoad = true;
+  } else {
+    historyStore = {
+      version: STORE_VERSION,
+      updatedAt: Date.now(),
+      accountSpans: [],
+      accounts: {},
+    };
+  }
 
   let historySaveTimer = null;
   let historyDirty = false;
   let cacheDirty = false;
   let activeScanPromise = null;
 
-  // Live DB tracking baselines for accurate active-account cycle attribution
-  const trackerStartMs = Date.now();
-  let lastAccountEmail = '';
-  let lastAccountAnchorMs = trackerStartMs;
-  const knownDbSigs = new Map(); // filename -> last seen sig
-  const liveDbPoolTotals = new Map(); // filename -> Map<poolKey, totals>
+  // Monotonic sequence counters for zero-cost memoization of pure projections
+  let ledgerSeq = 1;
+  let cacheSeq = 1;
+  let flatRecordsCacheSeq = -1;
+  let flatRecordsCache = [];
+  const projectionCache = new Map(); // normEmail -> { key, result }
+
   let cachedDirMtimeMs = -1;
   let cachedDbEntries = [];
   let lastDirReadAt = 0;
   let lastFlushScanAt = 0;
 
-  function getSigMaxMtimeMs(sig) {
-    if (!sig || typeof sig !== 'string') return 0;
-    const [dbPart = '', walPart = ''] = sig.split('|');
-    const dbMtime = Number(dbPart.split(':')[0] || 0);
-    const walMtime = Number(walPart.split(':')[0] || 0);
-    return Math.max(Number.isFinite(dbMtime) ? dbMtime : 0, Number.isFinite(walMtime) ? walMtime : 0);
-  }
-
-  function listConversationDbEntries(nowMs = Date.now(), { force = false } = {}) {
-    if (!conversationsDir) return [];
-    let dirMtime = -1;
-    try {
-      const st = fs.statSync(conversationsDir, { throwIfNoEntry: false });
-      if (!st) return [];
-      dirMtime = Number(st.mtimeMs || 0);
-    } catch {
-      return [];
-    }
-    if (!force && cachedDbEntries.length > 0 && dirMtime === cachedDirMtimeMs && nowMs - lastDirReadAt < 30_000) {
-      return cachedDbEntries;
-    }
-    try {
-      const entries = fs.readdirSync(conversationsDir);
-      cachedDbEntries = entries.filter((name) => UUID_DB_RE.test(name));
-      cachedDirMtimeMs = dirMtime;
-      lastDirReadAt = nowMs;
-      return cachedDbEntries;
-    } catch {
-      return cachedDbEntries;
-    }
+  if (migratedOnLoad && historyPath) {
+    writeJsonAtomicSync(historyPath, historyStore);
   }
 
   function getExchangeRate() {
     const rate = Number(pricingManager?.exchangeRate?.rate);
     return Number.isFinite(rate) && rate > 0 ? rate : 6.7118;
+  }
+
+  function getPricingSig() {
+    const rate = getExchangeRate();
+    const updatedAt = pricingManager?.updatedAt || pricingManager?.exchangeRate?.date || '';
+    return `${rate}|${updatedAt}`;
+  }
+
+  function computeRecordCostUsd(rec) {
+    if (!pricingManager || typeof pricingManager.calculate !== 'function') {
+      return {
+        available: false,
+        usd: 0,
+        normalizedModel: normalizePricingModel(rec.model, rec.modelLabel) || '',
+        provider: '',
+      };
+    }
+    const inputTokens = (Number(rec.uncachedIn) || 0) + (Number(rec.cachedIn) || 0);
+    const outTokens = Number(rec.out) || 0;
+    const cost = pricingManager.calculate(
+      rec.model,
+      {
+        inputTokens,
+        uncachedInputTokens: Number(rec.uncachedIn) || 0,
+        cachedInputTokens: Number(rec.cachedIn) || 0,
+        outputTokens: outTokens,
+        thinkingTokens: Number(rec.think) || 0,
+      },
+      { modelLabel: rec.modelLabel, contextTier: rec.tier }
+    );
+    return {
+      available: Boolean(cost?.available),
+      usd: cost?.available ? Number(cost.total || 0) : 0,
+      normalizedModel: cost?.normalizedModel || normalizePricingModel(rec.model, rec.modelLabel) || '',
+      provider: cost?.provider || '',
+    };
+  }
+
+  function getFlatRecords() {
+    if (flatRecordsCacheSeq === cacheSeq) return flatRecordsCache;
+    const out = [];
+    for (const [fileName, entry] of fileCache.entries()) {
+      const recs = entry?.records || [];
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i];
+        if (!r || !(Number(r.tsMs) > 0)) continue;
+        out.push({ ...r, fileName });
+      }
+    }
+    flatRecordsCache = out;
+    flatRecordsCacheSeq = cacheSeq;
+    return out;
   }
 
   function scheduleHistorySave() {
@@ -376,7 +1003,7 @@ export function createUsageStatsManager({
       cacheDirty = false;
       const filesObj = {};
       for (const [k, v] of fileCache.entries()) filesObj[k] = v;
-      writeJsonAtomicSync(cachePath, { version: 1, updatedAt: Date.now(), files: filesObj });
+      writeJsonAtomicSync(cachePath, { version: FILE_CACHE_VERSION, updatedAt: Date.now(), files: filesObj });
     }
   }
 
@@ -389,389 +1016,152 @@ export function createUsageStatsManager({
         email: String(email || norm).trim(),
         planName: String(planName || '').trim(),
         knownPools: [],
-        activeCycles: {},
-        history: [],
+        events: [],
+        legacyHistory: [],
+        deletedIds: [],
       };
       historyStore.accounts[norm] = acct;
+    } else {
+      if (email) acct.email = String(email).trim();
+      if (planName) acct.planName = String(planName).trim();
+      if (!Array.isArray(acct.knownPools)) acct.knownPools = [];
+      if (!Array.isArray(acct.events)) acct.events = [];
+      if (!Array.isArray(acct.legacyHistory)) acct.legacyHistory = [];
+      if (!Array.isArray(acct.deletedIds)) acct.deletedIds = [];
     }
-    if (planName && String(planName).trim()) {
-      acct.planName = String(planName).trim();
-    }
-    if (!acct.activeCycles || typeof acct.activeCycles !== 'object') acct.activeCycles = {};
-    if (!Array.isArray(acct.history)) acct.history = [];
-    if (!Array.isArray(acct.knownPools)) acct.knownPools = [];
     return acct;
   }
 
-  function computeRecordCostUsd(rec) {
-    const inputTokens = (Number(rec.uncachedIn) || 0) + (Number(rec.cachedIn) || 0);
-    const outTokens = Number(rec.out) || 0;
-    const cost = pricingManager.calculate(
-      rec.model,
-      {
-        inputTokens,
-        uncachedInputTokens: Number(rec.uncachedIn) || 0,
-        cachedInputTokens: Number(rec.cachedIn) || 0,
-        outputTokens: outTokens,
-        thinkingTokens: Number(rec.think) || 0,
-      },
-      { modelLabel: rec.modelLabel, contextTier: rec.tier }
-    );
-    return {
-      available: Boolean(cost?.available),
-      usd: cost?.available ? Number(cost.total || 0) : 0,
-      normalizedModel: cost?.normalizedModel || normalizePricingModel(rec.model, rec.modelLabel) || '',
-      provider: cost?.provider || '',
-    };
-  }
-
-  function aggregateRecordsByPool(records, knownPoolsSet, minTsMs = 0) {
-    const byPool = new Map();
-    const seenTurnsByPool = new Map();
-    for (let i = 0; i < records.length; i++) {
-      const rec = records[i];
-      if (minTsMs > 0 && Number(rec.tsMs || 0) < minTsMs) continue;
-      const poolKey = classifyPoolKeyFromModel(rec.model, rec.modelLabel, knownPoolsSet);
-      let tot = byPool.get(poolKey);
-      if (!tot) {
-        tot = emptyUsageTotals();
-        byPool.set(poolKey, tot);
-        seenTurnsByPool.set(poolKey, new Set());
-      }
-      const c = computeRecordCostUsd(rec);
-      const uncached = Number(rec.uncachedIn) || 0;
-      const cached = Number(rec.cachedIn) || 0;
-      const out = Number(rec.out) || 0;
-      const think = Number(rec.think) || 0;
-      const inp = uncached + cached;
-      tot.usd += c.usd;
-      tot.inputTokens += inp;
-      tot.uncachedInputTokens += uncached;
-      tot.cachedInputTokens += cached;
-      tot.outputTokens += out;
-      tot.thinkingTokens += think;
-      tot.tokens += inp + out;
-      tot.calls += Number(rec.calls) || 0;
-      if (rec.turnIdx >= 0) {
-        seenTurnsByPool.get(poolKey).add(rec.turnIdx);
-      }
-    }
-    for (const [poolKey, set] of seenTurnsByPool.entries()) {
-      const tot = byPool.get(poolKey);
-      if (tot) tot.turns = set.size;
-    }
-    return byPool;
-  }
-
-  function resolveKnownPoolsSet(email = '') {
-    const norm = normalizeEmail(email);
-    if (norm && historyStore.accounts[norm]) {
-      return new Set(Array.isArray(historyStore.accounts[norm].knownPools) ? historyStore.accounts[norm].knownPools : []);
-    }
-    const merged = new Set();
-    for (const acct of Object.values(historyStore.accounts || {})) {
-      if (Array.isArray(acct?.knownPools)) {
-        for (const k of acct.knownPools) merged.add(k);
-      }
-    }
-    return merged;
-  }
-
-  function seedLiveBaselines({ onlyRecent = true, email = '' } = {}) {
-    const now = Date.now();
-    const dbNames = listConversationDbEntries(now, { force: true });
-    if (dbNames.length === 0) return;
-    const knownPoolsSet = resolveKnownPoolsSet(email);
-    for (let i = 0; i < dbNames.length; i++) {
-      const name = dbNames[i];
-      const fullPath = path.join(conversationsDir, name);
-      const sig = getDbSignature(fullPath);
-      if (!sig) continue;
-      knownDbSigs.set(name, sig);
-
-      if (onlyRecent) {
-        const mtime = getSigMaxMtimeMs(sig);
-        if (now - mtime > RECENT_SEED_WINDOW_MS) continue;
-      }
-      const cached = fileCache.get(name);
-      if (cached && cached.sig === sig) {
-        liveDbPoolTotals.set(name, aggregateRecordsByPool(cached.records, knownPoolsSet, 0));
-      } else {
-        const parsed = parseConversationUsageRecords(fullPath);
-        if (parsed.ok) {
-          fileCache.set(name, { sig, records: parsed.records });
-          cacheDirty = true;
-          liveDbPoolTotals.set(name, aggregateRecordsByPool(parsed.records, knownPoolsSet, 0));
-        }
-      }
-    }
-  }
-
-  // Seed baselines immediately on creation (fast: only recently modified DBs)
-  seedLiveBaselines({ onlyRecent: true });
-
-  function diffPoolTotals(prevMap, nextMap) {
-    const deltas = new Map();
-    for (const [poolKey, next] of nextMap.entries()) {
-      const prev = prevMap?.get(poolKey) || emptyUsageTotals();
-      const dTokens = Math.max(0, next.tokens - prev.tokens);
-      const dUsd = Math.max(0, next.usd - prev.usd);
-      if (dTokens <= 0 && dUsd <= 0) continue;
-      deltas.set(poolKey, {
-        usd: dUsd,
-        tokens: dTokens,
-        inputTokens: Math.max(0, next.inputTokens - prev.inputTokens),
-        uncachedInputTokens: Math.max(0, next.uncachedInputTokens - prev.uncachedInputTokens),
-        cachedInputTokens: Math.max(0, next.cachedInputTokens - prev.cachedInputTokens),
-        outputTokens: Math.max(0, next.outputTokens - prev.outputTokens),
-        thinkingTokens: Math.max(0, next.thinkingTokens - prev.thinkingTokens),
-        turns: Math.max(0, next.turns - prev.turns),
-        calls: Math.max(0, next.calls - prev.calls),
-      });
-    }
-    return deltas;
-  }
-
-  function isPoolWaitingRollover(acct, poolKey, nowMs) {
-    if (!acct || !acct.activeCycles) return true;
-    let foundAny = false;
-    for (const cycle of Object.values(acct.activeCycles)) {
-      if (!cycle || cycle.poolKey !== poolKey) continue;
-      foundAny = true;
-      if (cycle.resetTs > 0 && nowMs >= cycle.resetTs) {
+  function touchAccountSpan(normEmail, nowMs = Date.now()) {
+    if (!normEmail) return false;
+    const spans = historyStore.accountSpans;
+    const last = spans.length > 0 ? spans[spans.length - 1] : null;
+    if (
+      last &&
+      last.email === normEmail &&
+      nowMs >= (Number(last.startTs) || 0) &&
+      nowMs - (Number(last.endTs) || 0) <= SPAN_MERGE_GAP_MS
+    ) {
+      if (nowMs > last.endTs) {
+        last.endTs = nowMs;
+        ledgerSeq += 1;
         return true;
       }
+      return false;
     }
-    return !foundAny;
+    spans.push({ email: normEmail, startTs: nowMs, endTs: nowMs });
+    // Prune old spans beyond retention window
+    const cutoff = nowMs - EVENT_RETENTION_MS;
+    while (spans.length > 0 && (Number(spans[0].endTs) || 0) < cutoff) {
+      spans.shift();
+    }
+    ledgerSeq += 1;
+    return true;
   }
 
-  function applyPoolDeltasToActiveCycles(email, deltasByPool, nowMs = Date.now()) {
-    const acct = ensureAccountBucket(email);
-    if (!acct || deltasByPool.size === 0) return { changed: false, appliedPools: new Set() };
-    let changed = false;
-    const appliedPools = new Set();
-    for (const [poolKey, d] of deltasByPool.entries()) {
-      if (isPoolWaitingRollover(acct, poolKey, nowMs)) continue;
-      let poolApplied = false;
-      for (const cycle of Object.values(acct.activeCycles)) {
-        if (!cycle || typeof cycle !== 'object' || cycle.poolKey !== poolKey) continue;
-        if (cycle.resetTs > 0 && nowMs >= cycle.resetTs) continue;
-        cycle.usedUsd = (Number(cycle.usedUsd) || 0) + d.usd;
-        cycle.usedTokens = (Number(cycle.usedTokens) || 0) + d.tokens;
-        cycle.inputTokens = (Number(cycle.inputTokens) || 0) + d.inputTokens;
-        cycle.uncachedInputTokens = (Number(cycle.uncachedInputTokens) || 0) + d.uncachedInputTokens;
-        cycle.cachedInputTokens = (Number(cycle.cachedInputTokens) || 0) + d.cachedInputTokens;
-        cycle.outputTokens = (Number(cycle.outputTokens) || 0) + d.outputTokens;
-        cycle.thinkingTokens = (Number(cycle.thinkingTokens) || 0) + d.thinkingTokens;
-        cycle.turns = (Number(cycle.turns) || 0) + d.turns;
-        cycle.calls = (Number(cycle.calls) || 0) + d.calls;
-        cycle.lastDeltaAt = nowMs;
-        poolApplied = true;
-        changed = true;
-      }
-      if (poolApplied) appliedPools.add(poolKey);
+  function listConversationDbEntries(nowMs = Date.now(), { force = false } = {}) {
+    if (!conversationsDir) return [];
+    let dirMtime = -1;
+    try {
+      const st = fs.statSync(conversationsDir, { throwIfNoEntry: false });
+      if (!st) return [];
+      dirMtime = Number(st.mtimeMs || 0);
+    } catch {
+      return [];
     }
-    if (changed) scheduleHistorySave();
-    return { changed, appliedPools };
+    if (!force && cachedDbEntries.length > 0 && dirMtime === cachedDirMtimeMs && nowMs - lastDirReadAt < 30_000) {
+      return cachedDbEntries;
+    }
+    try {
+      const entries = fs.readdirSync(conversationsDir);
+      cachedDbEntries = entries.filter((name) => UUID_DB_RE.test(name));
+      cachedDirMtimeMs = dirMtime;
+      lastDirReadAt = nowMs;
+      return cachedDbEntries;
+    } catch {
+      return cachedDbEntries;
+    }
   }
 
-  function handleAccountChangeIfNeeded(email, nowMs = Date.now()) {
-    const norm = normalizeEmail(email);
-    if (!norm) return;
-    if (lastAccountEmail && lastAccountEmail !== norm) {
-      // Account switched: re-baseline changed DBs so previous account's lingering writes don't bleed in
-      lastAccountAnchorMs = nowMs;
-      seedLiveBaselines({ onlyRecent: true, email: norm });
-    }
-    lastAccountEmail = norm;
-  }
-
-  function processChangedDbFile(filename, fullPath, email, knownPoolsSet, nowMs = Date.now()) {
+  function refreshSingleDbFile(filename, fullPath) {
     const sig = getDbSignature(fullPath);
     if (!sig) return false;
-    const prevSig = knownDbSigs.get(filename);
-    if (prevSig === sig && liveDbPoolTotals.has(filename)) return false;
-
+    const prev = fileCache.get(filename);
+    if (prev && prev.sig === sig && !prev.deletedAt) return false;
     const parsed = parseConversationUsageRecords(fullPath);
     if (!parsed.ok) return false;
-
-    // Read previous cached snapshot BEFORE overwriting fileCache so hot-restarts
-    // and ongoing multi-tool turns diff accurately instead of falling back to turn startTsMs.
-    const prevCached = fileCache.get(filename);
     fileCache.set(filename, { sig, records: parsed.records });
     cacheDirty = true;
-
-    const nextTotals = aggregateRecordsByPool(parsed.records, knownPoolsSet, 0);
-    let prevTotals = liveDbPoolTotals.get(filename);
-    if (!prevTotals) {
-      const anchorTotals = aggregateRecordsByPool(
-        parsed.records.filter((r) => Number(r.tsMs || 0) < lastAccountAnchorMs),
-        knownPoolsSet,
-        0
-      );
-      if (prevCached && Array.isArray(prevCached.records)) {
-        const cachedTotals = aggregateRecordsByPool(prevCached.records, knownPoolsSet, 0);
-        prevTotals = new Map();
-        for (const pk of new Set([...cachedTotals.keys(), ...anchorTotals.keys()])) {
-          const ca = cachedTotals.get(pk);
-          const an = anchorTotals.get(pk);
-          if (!ca) {
-            prevTotals.set(pk, an);
-          } else if (!an) {
-            prevTotals.set(pk, ca);
-          } else {
-            const merged = emptyUsageTotals();
-            for (const f of Object.keys(merged)) {
-              merged[f] = Math.max(Number(ca[f]) || 0, Number(an[f]) || 0);
-            }
-            prevTotals.set(pk, merged);
-          }
-        }
-      } else {
-        prevTotals = anchorTotals;
-      }
-    }
-
-    if (!email) {
-      knownDbSigs.set(filename, sig);
-      liveDbPoolTotals.set(filename, nextTotals);
-      return false;
-    }
-
-    const deltas = diffPoolTotals(prevTotals, nextTotals);
-    if (deltas.size === 0) {
-      knownDbSigs.set(filename, sig);
-      liveDbPoolTotals.set(filename, nextTotals);
-      return false;
-    }
-
-    const { changed, appliedPools } = applyPoolDeltasToActiveCycles(email, deltas, nowMs);
-    const hasDeferredPools = [...deltas.keys()].some((k) => !appliedPools.has(k));
-    if (!hasDeferredPools) {
-      knownDbSigs.set(filename, sig);
-      liveDbPoolTotals.set(filename, nextTotals);
-    } else {
-      // Advance baseline only for pools actually credited; leave deferred pools (waiting for
-      // cycle rollover in recordQuotaSnapshot) unconsumed so they land cleanly in the new cycle.
-      const mergedTotals = new Map(prevTotals);
-      for (const poolKey of appliedPools) {
-        const nextPool = nextTotals.get(poolKey);
-        if (nextPool) mergedTotals.set(poolKey, nextPool);
-      }
-      liveDbPoolTotals.set(filename, mergedTotals);
-    }
-    return changed;
+    cacheSeq += 1;
+    return true;
   }
 
-  function flushModifiedDbsForAccount(email, nowMs = Date.now(), { force = false } = {}) {
-    const norm = normalizeEmail(email);
-    if (!norm || !conversationsDir) return false;
-    if (!force && nowMs - lastFlushScanAt < 5000) return false;
+  function refreshRecentlyModifiedDbs(nowMs = Date.now(), { force = false } = {}) {
+    if (!conversationsDir) return false;
+    if (!force && nowMs - lastFlushScanAt < 8_000) return false;
     lastFlushScanAt = nowMs;
-
-    const acct = historyStore.accounts[norm];
-    const knownPoolsSet = new Set(Array.isArray(acct?.knownPools) ? acct.knownPools : []);
-    const dbNames = listConversationDbEntries(nowMs, { force });
+    const names = listConversationDbEntries(nowMs, { force });
     let anyChanged = false;
-    for (let i = 0; i < dbNames.length; i++) {
-      const name = dbNames[i];
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
       const fullPath = path.join(conversationsDir, name);
-      const sig = getDbSignature(fullPath);
-      if (!sig) continue;
-      if (knownDbSigs.get(name) === sig && liveDbPoolTotals.has(name)) continue;
-      if (processChangedDbFile(name, fullPath, norm, knownPoolsSet, nowMs)) {
+      if (refreshSingleDbFile(name, fullPath)) {
         anyChanged = true;
       }
     }
     return anyChanged;
   }
 
-  function upsertHistoryFromCycle(acct, cycle, nowMs = Date.now()) {
-    if (!acct || !cycle) return false;
-    const deltaFrac = Math.max(0, (Number(cycle.startFrac) || 0) - (Number(cycle.minFrac) || 0));
-    const usedTokens = Number(cycle.usedTokens) || 0;
-    const usedUsd = Number(cycle.usedUsd) || 0;
-    const isActual = Boolean(
-      cycle.completedFull && cycle.startedFromFull && !cycle.incomplete && usedTokens > 0 && usedUsd > 0
-    );
-    if (!isActual && (usedTokens <= 0 || usedUsd <= 0 || deltaFrac < minEstDeltaForWindow(cycle.window) || cycle.incomplete)) {
-      return false;
-    }
+  function pruneAndFreezeAccountEvents(acct, normEmail, nowMs) {
+    if (!acct || !Array.isArray(acct.events) || acct.events.length === 0) return false;
+    const cutoff = nowMs - EVENT_RETENTION_MS;
+    if ((Number(acct.events[0]?.ts) || nowMs) >= cutoff) return false;
 
-    const fullUsd = isActual ? usedUsd : usedUsd / deltaFrac;
-    const fullTokens = isActual ? usedTokens : Math.round(usedTokens / deltaFrac);
-    if (!Number.isFinite(fullUsd) || fullUsd <= 0 || !Number.isFinite(fullTokens) || fullTokens <= 0) return false;
-
-    const record = {
-      id: cycle.id,
-      email: acct.email,
-      poolKey: cycle.poolKey,
-      groupName: cycle.groupName || shortPoolDisplayName(cycle.poolKey),
-      window: cycle.window,
-      planName: cycle.planName || acct.planName || '',
-      startTs: cycle.firstSeenAt || nowMs,
-      endTs: cycle.completedAt || cycle.lastSeenAt || nowMs,
-      resetTs: cycle.resetTs || 0,
-      startFrac: Number(cycle.startFrac) || 0,
-      endFrac: Number(cycle.minFrac) || 0,
-      deltaFrac,
-      mode: isActual ? 'actual' : 'est',
-      incomplete: Boolean(cycle.incomplete),
-      usedUsd,
-      fullUsd: Number.isFinite(fullUsd) ? fullUsd : 0,
-      usedTokens,
-      fullTokens,
-      inputTokens: Number(cycle.inputTokens) || 0,
-      cachedInputTokens: Number(cycle.cachedInputTokens) || 0,
-      outputTokens: Number(cycle.outputTokens) || 0,
-      thinkingTokens: Number(cycle.thinkingTokens) || 0,
-      turns: Number(cycle.turns) || 0,
-      calls: Number(cycle.calls) || 0,
-    };
-
-    const idx = acct.history.findIndex((h) => h.id === cycle.id);
-    if (idx >= 0) {
-      acct.history[idx] = record;
-    } else {
-      acct.history.unshift(record);
-      if (acct.history.length > MAX_HISTORY_PER_ACCOUNT) {
-        acct.history.length = MAX_HISTORY_PER_ACCOUNT;
+    // Freeze any expired cycles older than FREEZE_EXPIRED_AFTER_MS before pruning old events
+    const proj = getProjectedForAccount(normEmail, acct, nowMs);
+    const seenLegacyIds = new Set(acct.legacyHistory.map((h) => h?.id).filter(Boolean));
+    const deletedSet = new Set(acct.deletedIds || []);
+    let changed = false;
+    for (let i = 0; i < proj.history.length; i++) {
+      const h = proj.history[i];
+      if (!h || seenLegacyIds.has(h.id) || deletedSet.has(h.id)) continue;
+      if (h.resetTs > 0 && nowMs - h.resetTs > FREEZE_EXPIRED_AFTER_MS) {
+        acct.legacyHistory.unshift({ ...h });
+        seenLegacyIds.add(h.id);
+        changed = true;
       }
     }
-    return true;
+    if (acct.legacyHistory.length > MAX_HISTORY_PER_ACCOUNT) {
+      acct.legacyHistory.sort((a, b) => (Number(b?.endTs) || 0) - (Number(a?.endTs) || 0));
+      acct.legacyHistory.length = MAX_HISTORY_PER_ACCOUNT;
+    }
+
+    const beforeLen = acct.events.length;
+    acct.events = acct.events.filter((e) => (Number(e?.ts) || 0) >= cutoff);
+    if (acct.events.length !== beforeLen) {
+      changed = true;
+      ledgerSeq += 1;
+    }
+    return changed;
   }
 
-  function createFreshCycle({ poolKey, groupName, window, planName, frac, resetTime, resetTs, nowMs }) {
-    const id = `${poolKey}:${window}:${resetTs || nowMs}:${Math.random().toString(36).slice(2, 7)}`;
-    return {
-      id,
-      poolKey,
-      groupName,
-      window,
-      planName: String(planName || '').trim(),
-      resetTime: String(resetTime || '').trim(),
-      resetTs: Number.isFinite(resetTs) && resetTs > 0 ? resetTs : 0,
-      firstSeenAt: nowMs,
-      lastSeenAt: nowMs,
-      lastDeltaAt: 0,
-      startFrac: frac,
-      lastFrac: frac,
-      minFrac: frac,
-      lastFracUsedTokens: 0,
-      startedFromFull: frac >= FULL_START_THRESHOLD,
-      completedFull: false,
-      completedAt: 0,
-      incomplete: false,
-      usedUsd: 0,
-      usedTokens: 0,
-      inputTokens: 0,
-      uncachedInputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      thinkingTokens: 0,
-      turns: 0,
-      calls: 0,
-    };
+  function getProjectedForAccount(normEmail, acct, nowMs = Date.now()) {
+    // Quantize nowMs to 15s buckets for cache hits while still settling 30s flush-grace promptly
+    const timeBucket = Math.floor(nowMs / 15_000);
+    const key = `${ledgerSeq}|${cacheSeq}|${getPricingSig()}|${timeBucket}`;
+    const cached = projectionCache.get(normEmail);
+    if (cached && cached.key === key) return cached.result;
+
+    const result = projectAccountCycles({
+      acct,
+      normEmail,
+      accountSpans: historyStore.accountSpans,
+      allRecords: getFlatRecords(),
+      priceRecordFn: computeRecordCostUsd,
+      nowMs,
+    });
+    projectionCache.set(normEmail, { key, result });
+    return result;
   }
 
   function recordQuotaSnapshot({ email, planName = '', quota, nowMs = Date.now() } = {}) {
@@ -779,25 +1169,24 @@ export function createUsageStatsManager({
     const groups = Array.isArray(quota?.groups) ? quota.groups : [];
     if (!norm || groups.length === 0) return false;
 
-    handleAccountChangeIfNeeded(norm, nowMs);
     const acct = ensureAccountBucket(email, planName);
     if (!acct) return false;
 
-    // Record known pools for this account (so Argon pool routing works if present)
+    let changed = touchAccountSpan(norm, nowMs);
+
     const poolSet = new Set(acct.knownPools);
     for (const g of groups) {
       poolSet.add(classifyPoolKeyFromGroup(g));
     }
-    acct.knownPools = [...poolSet];
+    const nextPools = [...poolSet];
+    if (nextPools.length !== acct.knownPools.length) {
+      acct.knownPools = nextPools;
+      changed = true;
+    }
 
     const effPlan = String(planName || acct.planName || '').trim();
-    const bucketUpdates = [];
-    const seenCycleKeys = new Set();
-    let changed = false;
-    let hadTransition = false;
-    let hadQuotaDrop = false;
+    let hadDrop = false;
 
-    // Step 1: Detect cycle transitions & archive expired/reset cycles BEFORE flushing new DB deltas
     for (let i = 0; i < groups.length; i++) {
       const g = groups[i];
       const poolKey = classifyPoolKeyFromGroup(g);
@@ -812,161 +1201,52 @@ export function createUsageStatsManager({
         const frac = Number(b.remainingFraction);
         if (!Number.isFinite(frac)) continue;
         const clampedFrac = Math.max(0, Math.min(1, frac));
-        const resetTime = String(b.resetTime || '').trim();
-        const resetTsRaw = Date.parse(resetTime);
+        const resetTsRaw = Date.parse(String(b.resetTime || '').trim());
         const resetTs = Number.isFinite(resetTsRaw) && resetTsRaw > 0 ? resetTsRaw : 0;
 
-        const cycleKey = `${poolKey}::${win}`;
-        seenCycleKeys.add(cycleKey);
-        const prev = acct.activeCycles[cycleKey];
-
-        if (!prev) {
-          acct.activeCycles[cycleKey] = createFreshCycle({
-            poolKey,
-            groupName,
-            window: win,
-            planName: effPlan,
-            frac: clampedFrac,
-            resetTime,
-            resetTs,
-            nowMs,
-          });
-          changed = true;
-          hadTransition = true;
-          continue;
-        }
-
-        // Unstarted 100% waiting bucket: defined by never having observed <99.5% yet,
-        // NOT by usedTokens === 0 (since onConversationUpdated may credit Turn 1 before sync-quota arrives).
-        const wasWaitingFull =
-          Number(prev.startFrac) >= FULL_START_THRESHOLD && Number(prev.minFrac) >= FULL_START_THRESHOLD;
-        const stillFull = clampedFrac >= FULL_START_THRESHOLD;
-        if (wasWaitingFull && stillFull) {
-          prev.pendingResetShift = null;
-          prev.resetTime = resetTime;
-          prev.resetTs = resetTs;
-          prev.lastSeenAt = nowMs;
-          prev.groupName = groupName;
-          if (effPlan) prev.planName = effPlan;
-          continue;
-        }
-
-        const resetShifted =
-          prev.resetTs > 0 &&
-          resetTs > 0 &&
-          Math.abs(resetTs - prev.resetTs) > RESET_MATCH_TOLERANCE_MS &&
-          !(wasWaitingFull && clampedFrac < FULL_START_THRESHOLD && resetTs >= prev.resetTs - RESET_MATCH_TOLERANCE_MS);
-        const fracJumpedUp = clampedFrac > prev.lastFrac + 0.05;
-        const expiredResetToFull =
-          prev.resetTs > 0 &&
-          stillFull &&
-          Number(prev.minFrac) < FULL_START_THRESHOLD &&
-          (resetTs === 0 ? nowMs >= prev.resetTs : nowMs > prev.resetTs + RESET_MATCH_TOLERANCE_MS);
-        const planChanged = Boolean(effPlan && prev.planName && effPlan !== prev.planName);
-
-        // Guard against single-frame backend resetTime glitches while still well inside the active window.
-        let confirmedResetShift = resetShifted;
-        if (
-          resetShifted &&
-          !fracJumpedUp &&
-          !expiredResetToFull &&
-          !planChanged &&
-          !wasWaitingFull &&
-          nowMs < prev.resetTs - RESET_MATCH_TOLERANCE_MS
-        ) {
-          const pending = prev.pendingResetShift;
-          if (pending && Math.abs(pending.resetTs - resetTs) <= RESET_MATCH_TOLERANCE_MS) {
-            confirmedResetShift = true;
-          } else {
-            prev.pendingResetShift = { resetTs, seenAt: nowMs };
-            continue;
+        // Find last event for this (poolKey, win) for lossless deduplication
+        let lastEvt = null;
+        for (let k = acct.events.length - 1; k >= 0; k--) {
+          const ev = acct.events[k];
+          if (ev.poolKey === poolKey && ev.window === win) {
+            lastEvt = ev;
+            break;
           }
-        } else if (!resetShifted) {
-          prev.pendingResetShift = null;
         }
 
-        if (confirmedResetShift || fracJumpedUp || expiredResetToFull || planChanged) {
-          prev.pendingResetShift = null;
-          upsertHistoryFromCycle(acct, prev, nowMs);
-          acct.activeCycles[cycleKey] = createFreshCycle({
+        const resetChanged =
+          !lastEvt ||
+          (lastEvt.resetTs === 0) !== (resetTs === 0) ||
+          (resetTs > 0 && lastEvt.resetTs > 0 && !sameResetTs(lastEvt.resetTs, resetTs));
+        const fracChanged = !lastEvt || Math.abs(clampedFrac - Number(lastEvt.frac)) >= 0.001;
+        const planChanged = !lastEvt || String(lastEvt.planName || '') !== effPlan;
+        const heartbeatDue = !lastEvt || nowMs - (Number(lastEvt.ts) || 0) >= EVENT_HEARTBEAT_MS;
+
+        if (lastEvt && clampedFrac < Number(lastEvt.frac) - 0.0005) {
+          hadDrop = true;
+        }
+
+        if (resetChanged || fracChanged || planChanged || heartbeatDue) {
+          acct.events.push({
+            ts: nowMs,
             poolKey,
             groupName,
             window: win,
             planName: effPlan,
             frac: clampedFrac,
-            resetTime,
             resetTs,
-            nowMs,
           });
+          ledgerSeq += 1;
           changed = true;
-          hadTransition = true;
-          continue;
         }
-
-        if (clampedFrac < prev.lastFrac - 0.0005 || (wasWaitingFull && clampedFrac < FULL_START_THRESHOLD)) {
-          hadQuotaDrop = true;
-        }
-        bucketUpdates.push({ cycle: prev, clampedFrac, resetTime, resetTs, groupName });
       }
     }
 
-    // Archive and prune stale expired cycles missing from this snapshot so they cannot block pool rollover
-    for (const [cycleKey, cycle] of Object.entries(acct.activeCycles)) {
-      if (seenCycleKeys.has(cycleKey) || !cycle) continue;
-      if (cycle.resetTs > 0 && nowMs > cycle.resetTs + RESET_MATCH_TOLERANCE_MS) {
-        upsertHistoryFromCycle(acct, cycle, nowMs);
-        delete acct.activeCycles[cycleKey];
-        changed = true;
-        hadTransition = true;
-      }
-    }
-
-    // Step 2: Flush any pending local DB deltas into the now-current active cycles
-    if (flushModifiedDbsForAccount(norm, nowMs, { force: hadTransition || hadQuotaDrop })) {
+    if (refreshRecentlyModifiedDbs(nowMs, { force: hadDrop })) {
       changed = true;
     }
-
-    // Step 3: Apply fraction progression, gap detection, and 100%->0% actual completion check
-    for (let i = 0; i < bucketUpdates.length; i++) {
-      const { cycle: prev, clampedFrac, resetTime, resetTs, groupName } = bucketUpdates[i];
-      const drop = prev.lastFrac - clampedFrac;
-      if (drop > 0.05) {
-        const noLocalTokensSinceLastFrac = (Number(prev.usedTokens) || 0) <= (Number(prev.lastFracUsedTokens) || 0);
-        const staleDelta = nowMs - (Number(prev.lastDeltaAt) || 0) > 15_000;
-        if (noLocalTokensSinceLastFrac && staleDelta) {
-          prev.incomplete = true;
-          changed = true;
-        }
-      }
-
-      if (Math.abs(clampedFrac - prev.lastFrac) >= 0.0001) {
-        prev.lastFrac = clampedFrac;
-        prev.lastFracUsedTokens = Number(prev.usedTokens) || 0;
-        if (clampedFrac < prev.minFrac) prev.minFrac = clampedFrac;
-        changed = true;
-      }
-      prev.lastSeenAt = nowMs;
-      if (resetTime) prev.resetTime = resetTime;
-      if (resetTs > 0) prev.resetTs = resetTs;
-      prev.groupName = groupName;
-      if (effPlan) prev.planName = effPlan;
-
-      // If started from 100% and reached exhausted (<1.5%) continuously with priced usage -> record as actual!
-      if (
-        !prev.completedFull &&
-        prev.startedFromFull &&
-        !prev.incomplete &&
-        prev.minFrac < DEPLETED_THRESHOLD &&
-        (Number(prev.usedTokens) || 0) > 0 &&
-        (Number(prev.usedUsd) || 0) > 0
-      ) {
-        prev.completedFull = true;
-        prev.completedAt = nowMs;
-        upsertHistoryFromCycle(acct, prev, nowMs);
-        changed = true;
-      } else if (prev.completedFull) {
-        upsertHistoryFromCycle(acct, prev, nowMs);
-      }
+    if (pruneAndFreezeAccountEvents(acct, norm, nowMs)) {
+      changed = true;
     }
 
     if (changed) scheduleHistorySave();
@@ -978,30 +1258,25 @@ export function createUsageStatsManager({
     if (!norm || !dbPath) return false;
     const filename = path.basename(dbPath);
     if (!UUID_DB_RE.test(filename)) return false;
-    handleAccountChangeIfNeeded(norm, nowMs);
-    const acct = historyStore.accounts[norm];
-    const knownPoolsSet = new Set(Array.isArray(acct?.knownPools) ? acct.knownPools : []);
-    return processChangedDbFile(filename, dbPath, norm, knownPoolsSet, nowMs);
+    const spanChanged = touchAccountSpan(norm, nowMs);
+    const dbChanged = refreshSingleDbFile(filename, dbPath);
+    if (spanChanged) scheduleHistorySave();
+    return spanChanged || dbChanged;
   }
 
   /**
    * 3-tier priority rule for resolving displayed official full quota of a bucket:
    * 1. Current cycle completed 100% -> 0%: current actual
-   * 2. Same-plan latest historical actual exists:
-   *    - Normal: keep showing latest actual (stable across resets & early noise)
-   *    - Drift override: if current cycle delta >= 15% and live cost est deviates > 25%
-   *      (or current usedUsd already exceeds last actual by > 15%), switch to live est
-   * 3. Never completed 100% -> 0%:
-   *    - Current cycle delta >= window threshold (5h: 10%, weekly: 5%): live est
-   *    - Else latest same-plan historical est meeting window threshold
-   *    - Else none
+   * 2. Same-plan latest historical actual exists (+ drift override if live cost deviates > 25%)
+   * 3. Never completed 100% -> 0%: current live est (>= window threshold) -> latest historical est -> none
    */
-  function resolveBucketCapacity(acct, poolKey, win, currentPlanName = '', nowMs = Date.now()) {
+  function resolveBucketCapacity(normEmail, acct, poolKey, win, currentPlanName = '', nowMs = Date.now()) {
     const rate = getExchangeRate();
     const minDeltaFrac = minEstDeltaForWindow(win);
     const effPlan = String(currentPlanName || acct?.planName || '').trim();
     const cycleKey = `${poolKey}::${win}`;
-    const rawCur = acct?.activeCycles?.[cycleKey] || null;
+    const proj = getProjectedForAccount(normEmail, acct, nowMs);
+    const rawCur = proj.activeByKey[cycleKey] || null;
     const cur = rawCur && (!rawCur.resetTs || rawCur.resetTs > nowMs - 60_000) ? rawCur : null;
 
     const curDelta = cur ? Math.max(0, (Number(cur.startFrac) || 0) - (Number(cur.minFrac) || 0)) : 0;
@@ -1055,7 +1330,7 @@ export function createUsageStatsManager({
       };
     }
 
-    const histList = Array.isArray(acct?.history) ? acct.history : [];
+    const histList = proj.history;
     const planMatches = (h) => !effPlan || !h.planName || h.planName === effPlan;
     const latestActual =
       histList.find(
@@ -1201,22 +1476,23 @@ export function createUsageStatsManager({
     const byAccount = {};
     for (const [normEmail, acct] of Object.entries(historyStore.accounts)) {
       if (!acct || typeof acct !== 'object') continue;
+      const proj = getProjectedForAccount(normEmail, acct, nowMs);
       const poolKeys = new Set(Array.isArray(acct.knownPools) ? acct.knownPools : []);
-      for (const c of Object.values(acct.activeCycles || {})) {
+      for (const c of Object.values(proj.activeByKey)) {
         if (c?.poolKey) poolKeys.add(c.poolKey);
       }
-      for (const h of acct.history || []) {
+      for (const h of proj.history) {
         if (h?.poolKey) poolKeys.add(h.poolKey);
       }
       const pools = {};
       for (const poolKey of poolKeys) {
-        const c5h = resolveBucketCapacity(acct, poolKey, '5h', acct.planName, nowMs);
-        const cWk = resolveBucketCapacity(acct, poolKey, 'weekly', acct.planName, nowMs);
+        const c5h = resolveBucketCapacity(normEmail, acct, poolKey, '5h', acct.planName, nowMs);
+        const cWk = resolveBucketCapacity(normEmail, acct, poolKey, 'weekly', acct.planName, nowMs);
         pools[poolKey] = {
           poolKey,
           groupName:
-            acct.activeCycles?.[`${poolKey}::5h`]?.groupName ||
-            acct.activeCycles?.[`${poolKey}::weekly`]?.groupName ||
+            proj.activeByKey[`${poolKey}::5h`]?.groupName ||
+            proj.activeByKey[`${poolKey}::weekly`]?.groupName ||
             shortPoolDisplayName(poolKey),
           '5h': c5h,
           weekly: cWk,
@@ -1250,6 +1526,7 @@ export function createUsageStatsManager({
 
     for (const [normEmail, acct] of Object.entries(historyStore.accounts)) {
       if (!acct || typeof acct !== 'object') continue;
+      const proj = getProjectedForAccount(normEmail, acct, nowMs);
       accounts.push({
         email: acct.email || normEmail,
         normEmail,
@@ -1257,24 +1534,23 @@ export function createUsageStatsManager({
       });
 
       const poolKeys = new Set(Array.isArray(acct.knownPools) ? acct.knownPools : []);
-      for (const c of Object.values(acct.activeCycles || {})) {
+      for (const c of Object.values(proj.activeByKey)) {
         if (c?.poolKey) poolKeys.add(c.poolKey);
       }
-      for (const h of acct.history || []) {
+      for (const h of proj.history) {
         if (h?.poolKey) poolKeys.add(h.poolKey);
       }
 
       for (const poolKey of poolKeys) {
         for (const win of ['5h', 'weekly']) {
-          const cap = resolveBucketCapacity(acct, poolKey, win, acct.planName, nowMs);
+          const cap = resolveBucketCapacity(normEmail, acct, poolKey, win, acct.planName, nowMs);
           if (cap.status === 'none' && !cap.currentUsed?.tokens) continue;
           summaries.push({
             email: acct.email || normEmail,
             normEmail,
             planName: acct.planName || '',
             poolKey,
-            groupName:
-              acct.activeCycles?.[`${poolKey}::${win}`]?.groupName || shortPoolDisplayName(poolKey),
+            groupName: proj.activeByKey[`${poolKey}::${win}`]?.groupName || shortPoolDisplayName(poolKey),
             window: win,
             ...cap,
           });
@@ -1283,10 +1559,14 @@ export function createUsageStatsManager({
 
       if (filterEmail && normEmail !== filterEmail) continue;
 
-      // Include active in-progress cycles (not yet archived) at top of records once delta reaches window threshold
-      const archivedIds = new Set((acct.history || []).map((h) => h.id));
-      for (const cycle of Object.values(acct.activeCycles || {})) {
-        if (!cycle || archivedIds.has(cycle.id)) continue;
+      const archivedIds = new Set(proj.history.map((h) => h.id));
+      const deletedSet = new Set(Array.isArray(acct.deletedIds) ? acct.deletedIds : []);
+      const hasSameResetInHistory = (cycle) =>
+        proj.history.some(
+          (h) => h.poolKey === cycle.poolKey && h.window === cycle.window && sameResetTs(h.resetTs, cycle.resetTs)
+        );
+      for (const cycle of Object.values(proj.activeByKey)) {
+        if (!cycle || archivedIds.has(cycle.id) || deletedSet.has(cycle.id) || hasSameResetInHistory(cycle)) continue;
         if (filterWin !== 'all' && cycle.window !== filterWin) continue;
         if (cycle.resetTs > 0 && cycle.resetTs < nowMs - 60_000) continue;
         const deltaFrac = Math.max(0, (Number(cycle.startFrac) || 0) - (Number(cycle.minFrac) || 0));
@@ -1315,6 +1595,7 @@ export function createUsageStatsManager({
           planName: cycle.planName || acct.planName || '',
           startTs: cycle.firstSeenAt || nowMs,
           endTs: cycle.lastSeenAt || nowMs,
+          resetTs: cycle.resetTs || 0,
           startFrac: Number(cycle.startFrac) || 0,
           endFrac: Number(cycle.minFrac) || 0,
           deltaFrac,
@@ -1335,7 +1616,7 @@ export function createUsageStatsManager({
         });
       }
 
-      for (const h of acct.history || []) {
+      for (const h of proj.history) {
         if (filterWin !== 'all' && h.window !== filterWin) continue;
         const isActual = h.mode === 'actual' && !h.incomplete;
         if (!isActual && (h.incomplete || Number(h.deltaFrac) < minEstDeltaForWindow(h.window))) continue;
@@ -1373,13 +1654,22 @@ export function createUsageStatsManager({
     const norm = normalizeEmail(email);
     const acct = historyStore.accounts[norm];
     if (!acct || !id) return false;
-    const before = acct.history.length;
-    acct.history = acct.history.filter((h) => h.id !== id);
-    if (acct.history.length !== before) {
-      scheduleHistorySave();
-      return true;
+    let changed = false;
+    const before = acct.legacyHistory.length;
+    acct.legacyHistory = acct.legacyHistory.filter((h) => h.id !== id);
+    if (acct.legacyHistory.length !== before) changed = true;
+    if (!acct.deletedIds.includes(id)) {
+      acct.deletedIds.push(id);
+      if (acct.deletedIds.length > MAX_HISTORY_PER_ACCOUNT) {
+        acct.deletedIds.splice(0, acct.deletedIds.length - MAX_HISTORY_PER_ACCOUNT);
+      }
+      changed = true;
     }
-    return false;
+    if (changed) {
+      ledgerSeq += 1;
+      scheduleHistorySave();
+    }
+    return changed;
   }
 
   async function refreshUsageCache({ force = false } = {}) {
@@ -1395,13 +1685,23 @@ export function createUsageStatsManager({
         return { scanned: 0, totalFiles: 0 };
       }
 
+      const now = Date.now();
       const dbFiles = entries.filter((name) => UUID_DB_RE.test(name));
       const liveSet = new Set(dbFiles);
       let dirty = false;
 
-      for (const cachedName of [...fileCache.keys()]) {
+      // Retain cached records of deleted .db files for 30 days so deleting a chat never drops recent cycle totals
+      for (const [cachedName, entry] of [...fileCache.entries()]) {
         if (!liveSet.has(cachedName)) {
-          fileCache.delete(cachedName);
+          if (!entry.deletedAt) {
+            entry.deletedAt = now;
+            dirty = true;
+          } else if (now - entry.deletedAt > DELETED_DB_RETENTION_MS) {
+            fileCache.delete(cachedName);
+            dirty = true;
+          }
+        } else if (entry.deletedAt) {
+          delete entry.deletedAt;
           dirty = true;
         }
       }
@@ -1414,7 +1714,7 @@ export function createUsageStatsManager({
         const sig = getDbSignature(fullPath);
         if (!sig) continue;
         const prev = fileCache.get(name);
-        if (!force && prev && prev.sig === sig) continue;
+        if (!force && prev && prev.sig === sig && !prev.deletedAt) continue;
 
         const parsed = parseConversationUsageRecords(fullPath);
         if (parsed.ok) {
@@ -1430,11 +1730,14 @@ export function createUsageStatsManager({
 
       if (dirty || cacheDirty) {
         cacheDirty = false;
+        cacheSeq += 1;
         const filesObj = {};
         for (const [k, v] of fileCache.entries()) filesObj[k] = v;
-        await writeJsonAtomic(cachePath, { version: 1, updatedAt: Date.now(), files: filesObj }).catch((err) => {
-          log(`[usage-stats] cache write failed: ${err?.message || err}`);
-        });
+        await writeJsonAtomic(cachePath, { version: FILE_CACHE_VERSION, updatedAt: Date.now(), files: filesObj }).catch(
+          (err) => {
+            log(`[usage-stats] cache write failed: ${err?.message || err}`);
+          }
+        );
       }
       return { scanned, totalFiles: dbFiles.length };
     })().finally(() => {
@@ -1473,12 +1776,10 @@ export function createUsageStatsManager({
         endMs = tmp;
       }
     } else {
-      // 'all'
       startMs = 0;
       endMs = now;
     }
 
-    // First pass for 'all' to find earliest timestamp
     let earliestTs = Infinity;
     const matched = [];
     const activeConvs = new Set();
@@ -1567,7 +1868,6 @@ export function createUsageStatsManager({
       mEntry.thinkingTokens += think;
       mEntry.calls += calls;
 
-      // Binary search bucket
       const ts = Number(rec.tsMs) || 0;
       let lo = 0;
       let hi = buckets.length - 1;

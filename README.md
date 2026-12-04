@@ -42,11 +42,8 @@
 常用开发命令：
 
 ```bash
-# 运行全部单元测试
+# 运行语法、注入脚本与发布日志校验
 npm test
-
-# 运行本地开发版接管与跟随退出测试脚本（加 --live 可顺带验证本机运行中的 Antigravity）
-npm run test:dev-launch
 
 # 直接以开发模式启动（自动接管正式版）
 npm run launch
@@ -61,7 +58,7 @@ npm run verify
 工作流位于 [.github/workflows/build-packages.yml](.github/workflows/build-packages.yml)：
 
 - 推送到 `master` / `main` 或 `v*` 标签（以及手动 `workflow_dispatch`）时：
-  1. 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 三端运行单元测试；
+  1. 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 三端运行语法与脚本校验（`npm test`）；
   2. 校验 `docs/releases/<package.json version>.md` 更新日志；
   3. 分别打包 `macos-arm64.dmg`、`macos-x64.dmg`、`windows-x64-Setup.exe`（Windows CI 中执行静默安装、快捷方式/非自启校验与卸载冒烟测试）；
   4. 生成包含 SHA-256 摘要的 `update.json` 清单，并发布为 GitHub Latest Release。

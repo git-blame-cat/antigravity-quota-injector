@@ -751,25 +751,37 @@ export function parseConversationUsageRecords(dbPath) {
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
     const stepCols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => c.name));
-    const userRows = stepCols.has('metadata')
-      ? db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC').all()
-      : db.prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC').all();
+    const hasMeta = stepCols.has('metadata');
+    const stepRows = hasMeta
+      ? db.prepare('SELECT idx, step_type, metadata FROM steps ORDER BY idx ASC').all()
+      : db.prepare('SELECT idx, step_type FROM steps ORDER BY idx ASC').all();
     const userStepIndices = [];
     const userTurnTsMs = [];
+    const stepTsByIdx = new Map();
     let fallbackTsMs = 0;
     try {
       fallbackTsMs = Math.round(fs.statSync(dbPath).mtimeMs || 0);
     } catch {}
 
-    for (let i = 0; i < userRows.length; i++) {
-      const r = userRows[i];
-      userStepIndices.push(Number(r.idx));
-      let tsSec = 0;
-      if (r.metadata instanceof Uint8Array) {
+    for (let i = 0; i < stepRows.length; i++) {
+      const r = stepRows[i];
+      const idx = Number(r.idx);
+      let tsMs = 0;
+      if (hasMeta && r.metadata instanceof Uint8Array) {
         const m = parseProto(r.metadata);
-        tsSec = readTimestampSec(m.get(1)) || readTimestampSec(m.get(6)) || 0;
+        const tsSec =
+          Number(r.step_type) === 14
+            ? readTimestampSec(m.get(1)) || readTimestampSec(m.get(6)) || 0
+            : extractStepMaxTimestampSec(m);
+        if (tsSec > 0) {
+          tsMs = Math.round(tsSec * 1000);
+          stepTsByIdx.set(idx, tsMs);
+        }
       }
-      userTurnTsMs.push(tsSec > 0 ? Math.round(tsSec * 1000) : 0);
+      if (Number(r.step_type) === 14) {
+        userStepIndices.push(idx);
+        userTurnTsMs.push(tsMs);
+      }
     }
 
     const genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
@@ -777,7 +789,8 @@ export function parseConversationUsageRecords(dbPath) {
       return { ok: true, records: [], turnCount: userStepIndices.length };
     }
 
-    // Group rows by (turnIdx, model, modelLabel, tier) for compact persistent caching
+    // Group rows by (turnIdx, 15s bucket, model, modelLabel, tier) for compact persistent caching
+    // while keeping sub-grace-window precision across 5h reset boundaries and quota poll intervals.
     const grouped = new Map();
     for (let i = 0; i < genRows.length; i++) {
       const parsed = parseGenMetadataRow(genRows[i]);
@@ -786,13 +799,21 @@ export function parseConversationUsageRecords(dbPath) {
       const totalCallTokens = callInput + parsed.outTok;
       if (totalCallTokens <= 0) continue;
 
-      const anchorStep = Math.max(...parsed.stepIds);
+      let anchorStep = -1;
+      let callTsMs = 0;
+      for (let s = 0; s < parsed.stepIds.length; s++) {
+        const sid = parsed.stepIds[s];
+        if (sid > anchorStep) anchorStep = sid;
+        const st = stepTsByIdx.get(sid) || 0;
+        if (st > callTsMs) callTsMs = st;
+      }
       const turnIdx = userStepIndices.length > 0 ? findTurnIndex(userStepIndices, anchorStep) : -1;
-      const tsMs = (turnIdx >= 0 && userTurnTsMs[turnIdx] > 0 ? userTurnTsMs[turnIdx] : 0) || fallbackTsMs;
+      const tsMs = callTsMs || (turnIdx >= 0 && userTurnTsMs[turnIdx] > 0 ? userTurnTsMs[turnIdx] : 0) || fallbackTsMs;
+      const timeBucket = tsMs > 0 ? Math.floor(tsMs / 15_000) : 0;
       const model = parsed.model || '';
       const modelLabel = parsed.modelLabel || '';
       const tier = resolveContextTier(model, callInput, modelLabel);
-      const key = `${turnIdx}|${model}|${modelLabel}|${tier}`;
+      const key = `${turnIdx}|${timeBucket}|${model}|${modelLabel}|${tier}`;
 
       let rec = grouped.get(key);
       if (!rec) {
@@ -809,6 +830,8 @@ export function parseConversationUsageRecords(dbPath) {
           think: 0,
         };
         grouped.set(key, rec);
+      } else if (tsMs > rec.tsMs) {
+        rec.tsMs = tsMs;
       }
       rec.calls += 1;
       rec.uncachedIn += parsed.inTok;
