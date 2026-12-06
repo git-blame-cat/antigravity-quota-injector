@@ -43,23 +43,31 @@ function sanitizePoolEntry(raw) {
   };
 }
 
-const MAX_PENDING_DELETES = 40;
+const MAX_HIDDEN_CASCADE_IDS = 300;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-function sanitizePendingDeletes(raw) {
-  if (!Array.isArray(raw)) return [];
-  const byId = new Map();
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const cascadeId = String(item.cascadeId || '').trim().toLowerCase();
-    if (!UUID_RE.test(cascadeId)) continue;
-    const rawAt = Number(item.deleteAfterAt);
-    const deleteAfterAt = Number.isFinite(rawAt) && rawAt > 0 ? Math.round(rawAt) : 0;
-    if (!deleteAfterAt) continue;
-    byId.set(cascadeId, { cascadeId, deleteAfterAt });
+function sanitizeHiddenCascadeIds(rawIds, legacyPendingDeletes) {
+  const seen = new Set();
+  const ordered = [];
+  const pushId = (raw) => {
+    const cid = String(raw || '').trim().toLowerCase();
+    if (!UUID_RE.test(cid) || seen.has(cid)) return;
+    seen.add(cid);
+    ordered.push(cid);
+  };
+  if (Array.isArray(legacyPendingDeletes)) {
+    for (const item of legacyPendingDeletes) {
+      pushId(item?.cascadeId);
+    }
   }
-  const list = [...byId.values()];
-  return list.length > MAX_PENDING_DELETES ? list.slice(list.length - MAX_PENDING_DELETES) : list;
+  if (Array.isArray(rawIds)) {
+    for (const id of rawIds) {
+      pushId(id);
+    }
+  }
+  return ordered.length > MAX_HIDDEN_CASCADE_IDS
+    ? ordered.slice(ordered.length - MAX_HIDDEN_CASCADE_IDS)
+    : ordered;
 }
 
 export function readKeepAliveStore(filePath) {
@@ -82,7 +90,7 @@ export function readKeepAliveStore(filePath) {
       }
       accounts[cleanAcct] = {
         pools,
-        pendingDeletes: sanitizePendingDeletes(acctVal?.pendingDeletes),
+        hiddenCascadeIds: sanitizeHiddenCascadeIds(acctVal?.hiddenCascadeIds, acctVal?.pendingDeletes),
       };
     }
     return { version: 1, accounts };
@@ -118,9 +126,13 @@ export function createKeepAliveManager({
   const ensureAccountPools = (accountEmail) => {
     const acctKey = normalizeAccountKey(accountEmail);
     if (!store.accounts[acctKey]) {
-      store.accounts[acctKey] = { pools: {}, pendingDeletes: [] };
-    } else if (!Array.isArray(store.accounts[acctKey].pendingDeletes)) {
-      store.accounts[acctKey].pendingDeletes = [];
+      store.accounts[acctKey] = { pools: {}, hiddenCascadeIds: [] };
+    } else if (!Array.isArray(store.accounts[acctKey].hiddenCascadeIds)) {
+      store.accounts[acctKey].hiddenCascadeIds = sanitizeHiddenCascadeIds(
+        null,
+        store.accounts[acctKey].pendingDeletes
+      );
+      delete store.accounts[acctKey].pendingDeletes;
     }
     return { acctKey, pools: store.accounts[acctKey].pools };
   };
@@ -159,56 +171,33 @@ export function createKeepAliveManager({
         };
       }
     }
-    const rawPending = store.accounts[acctKey]?.pendingDeletes;
-    const pendingDeletes = Array.isArray(rawPending)
-      ? rawPending.map((item) => ({ cascadeId: item.cascadeId, deleteAfterAt: item.deleteAfterAt }))
-      : [];
     const hiddenSet = new Set();
+    for (const lease of inFlight.values()) {
+      const cid = String(lease?.cascadeId || '').trim().toLowerCase();
+      if (UUID_RE.test(cid)) hiddenSet.add(cid);
+    }
     for (const acct of Object.values(store.accounts)) {
-      if (!Array.isArray(acct?.pendingDeletes)) continue;
-      for (const item of acct.pendingDeletes) {
-        const cid = String(item?.cascadeId || '').trim().toLowerCase();
+      if (!Array.isArray(acct?.hiddenCascadeIds)) continue;
+      for (const rawId of acct.hiddenCascadeIds) {
+        const cid = String(rawId || '').trim().toLowerCase();
         if (UUID_RE.test(cid)) hiddenSet.add(cid);
       }
     }
     return {
       accountId: acctKey,
       pools,
-      pendingDeletes,
       hiddenCascadeIds: [...hiddenSet].sort(),
     };
   };
 
-  const queuePendingDelete = ({ accountEmail = '', cascadeId, deleteAfterAt } = {}) => {
+  const recordHiddenCascadeId = ({ accountEmail = '', cascadeId } = {}) => {
     const cid = String(cascadeId || '').trim().toLowerCase();
     if (!UUID_RE.test(cid)) return getState(accountEmail);
     const { acctKey } = ensureAccountPools(accountEmail);
-    const rawAt = Number(deleteAfterAt);
-    const cleanAt = Number.isFinite(rawAt) && rawAt > 0 ? Math.round(rawAt) : nowFn() + 60_000;
-    const existing = store.accounts[acctKey].pendingDeletes || [];
-    const next = sanitizePendingDeletes([...existing, { cascadeId: cid, deleteAfterAt: cleanAt }]);
-    store.accounts[acctKey].pendingDeletes = next;
+    const existing = store.accounts[acctKey].hiddenCascadeIds || [];
+    const next = sanitizeHiddenCascadeIds([...existing, cid]);
+    store.accounts[acctKey].hiddenCascadeIds = next;
     save();
-    return getState(accountEmail);
-  };
-
-  const removePendingDeletes = ({ accountEmail = '', cascadeIds = [] } = {}) => {
-    const dropSet = new Set(
-      (Array.isArray(cascadeIds) ? cascadeIds : [])
-        .map((id) => String(id || '').trim().toLowerCase())
-        .filter((id) => UUID_RE.test(id)),
-    );
-    if (dropSet.size === 0) return getState(accountEmail);
-    const acctKey = normalizeAccountKey(accountEmail);
-    const acct = store.accounts[acctKey];
-    if (!acct || !Array.isArray(acct.pendingDeletes) || acct.pendingDeletes.length === 0) {
-      return getState(accountEmail);
-    }
-    const filtered = acct.pendingDeletes.filter((item) => !dropSet.has(item.cascadeId));
-    if (filtered.length !== acct.pendingDeletes.length) {
-      acct.pendingDeletes = filtered;
-      save();
-    }
     return getState(accountEmail);
   };
 
@@ -239,6 +228,7 @@ export function createKeepAliveManager({
     poolKey,
     manual = false,
     cooldownMs = defaultCooldownMs,
+    cascadeId = '',
   }) => {
     const nowMs = nowFn();
     pruneInFlight(nowMs);
@@ -262,7 +252,12 @@ export function createKeepAliveManager({
       }
     }
     const runId = crypto.randomUUID();
-    inFlight.set(leaseKey, { runId, startedAt: nowMs });
+    const cleanCid = String(cascadeId || '').trim().toLowerCase();
+    inFlight.set(leaseKey, {
+      runId,
+      startedAt: nowMs,
+      cascadeId: UUID_RE.test(cleanCid) ? cleanCid : '',
+    });
     target.entry.lastTriggeredAt = nowMs;
     target.entry.lastError = '';
     save();
@@ -306,7 +301,6 @@ export function createKeepAliveManager({
     setPoolModel,
     claimTrigger,
     completeTrigger,
-    queuePendingDelete,
-    removePendingDeletes,
+    recordHiddenCascadeId,
   };
 }

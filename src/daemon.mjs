@@ -33,6 +33,8 @@ import {
 } from './conversation-groups.mjs';
 import {
   createFollowAppController,
+  getMacFrontmostBundleId,
+  isAntigravityBundleId,
   isAntigravityProcessRunning,
   readAntigravityHostVersion,
   stopDaemonPid,
@@ -2267,6 +2269,7 @@ export async function runDaemon({
               accountEmail,
               poolKey: msg?.poolKey,
               manual: Boolean(msg?.manual),
+              cascadeId: msg?.cascadeId,
             });
       if (res.allowed) {
         await pushKeepAliveToAllSessions(accountEmail);
@@ -2291,73 +2294,13 @@ export async function runDaemon({
         error: msg?.error,
       });
       if (msg?.cascadeId) {
-        keepAliveManager.queuePendingDelete({
+        keepAliveManager.recordHiddenCascadeId({
           accountEmail,
           cascadeId: msg.cascadeId,
-          deleteAfterAt: msg.deleteAfterAt,
         });
       }
       await pushKeepAliveToAllSessions(accountEmail);
       return;
-    }
-    if (type === 'cleanup-done') {
-      const acctKey = accountEmail.trim().toLowerCase();
-      keepAliveManager.removePendingDeletes({
-        accountEmail,
-        cascadeIds: Array.isArray(msg?.cascadeIds) ? msg.cascadeIds : [],
-      });
-      if (acctKey) {
-        if (msg?.hasErrors) {
-          keepAliveCleanupNextAtByAcct.set(acctKey, Date.now() + 60_000);
-        } else {
-          keepAliveCleanupNextAtByAcct.delete(acctKey);
-        }
-      }
-      await pushKeepAliveToAllSessions(accountEmail);
-    }
-  };
-
-  // Single-process scheduler so multi-window Antigravity sessions never race on delayed trajectory cleanup.
-  const keepAliveCleanupNextAtByAcct = new Map();
-  const maybeDispatchKeepAliveCleanup = async () => {
-    if (batchStore.getRaw().active || switchInFlight || externalRestartInFlight) return;
-    let fallbackSession = null;
-    let mainSession = null;
-    for (const s of attached.values()) {
-      if (!s?.hostConfirmed || !s.hydrated || !s.client?.isOpen()) continue;
-      if (!resolveSessionEmail(s)) continue;
-      if (!detachedWindows.isDetachedTarget(s.targetId)) {
-        mainSession = s;
-        break;
-      }
-      if (!fallbackSession) fallbackSession = s;
-    }
-    const targetSession = mainSession || fallbackSession;
-    if (!targetSession) return;
-
-    const email = resolveSessionEmail(targetSession);
-    const acctKey = email.trim().toLowerCase();
-    if (!acctKey) return;
-    const nowMs = Date.now();
-    if (nowMs < (keepAliveCleanupNextAtByAcct.get(acctKey) || 0)) return;
-
-    const pending = keepAliveManager.getState(email)?.pendingDeletes;
-    if (!Array.isArray(pending) || pending.length === 0) return;
-    const maturedCount = pending.reduce((acc, item) => {
-      const afterAt = Number(item?.deleteAfterAt) || 0;
-      return afterAt > 0 && nowMs >= afterAt ? acc + 1 : acc;
-    }, 0);
-    if (maturedCount === 0) return;
-
-    const leaseMs = Math.min(90_000, maturedCount * 6_000 + 20_000);
-    keepAliveCleanupNextAtByAcct.set(acctKey, nowMs + leaseMs);
-    try {
-      await targetSession.client.send('Runtime.evaluate', {
-        expression: 'window.__aqRunKeepAliveCleanup && window.__aqRunKeepAliveCleanup()',
-        returnByValue: false,
-      });
-    } catch {
-      keepAliveCleanupNextAtByAcct.set(acctKey, nowMs + 15_000);
     }
   };
 
@@ -2376,6 +2319,26 @@ export async function runDaemon({
     await Promise.allSettled([...attached.values()].map((s) => pushBatchKeepAliveToSession(s)));
   };
 
+  const consumeAndRestoreBatchWindows = ({ prevTargetIds, inBackground = false } = {}) => {
+    const savedDetached = batchSavedDetachedItems;
+    const savedMains = batchSavedMainItems;
+    const savedFocusTarget = inBackground ? null : batchSavedFocusTarget;
+    const savedMainCount = batchSavedExpectedMainCount;
+    batchSavedDetachedItems = [];
+    batchSavedMainItems = [];
+    batchSavedFocusTarget = null;
+    batchSavedExpectedMainCount = 0;
+    if (savedDetached.length > 0 || savedMains.length > 0 || savedFocusTarget) {
+      schedulePostRestartRestore({
+        items: savedDetached,
+        mainItems: savedMains,
+        focusTarget: savedFocusTarget,
+        expectedMainCount: savedMainCount,
+        prevTargetIds,
+      });
+    }
+  };
+
   const finishBatchOrReturnToOrigin = async () => {
     if (batchDriverInFlight) return;
     const raw = batchStore.getRaw();
@@ -2392,14 +2355,14 @@ export async function runDaemon({
       }
 
       const activeSessions = [...attached.values()];
+      const lastItem = raw.items.length > 0 ? raw.items[raw.items.length - 1] : null;
       const alreadyOnOrigin =
         !raw.switchedAwayOnce ||
-        (Boolean(raw.originEmail) &&
+        (Boolean(lastItem?.isOrigin) &&
+          Boolean(raw.originEmail) &&
           activeSessions.some(
             (s) => String(s?.activeEmail || '').trim().toLowerCase() === raw.originEmail.toLowerCase()
-          ) &&
-          raw.items.length === 1 &&
-          Boolean(raw.items[0]?.isOrigin));
+          ));
 
       if (alreadyOnOrigin) {
         batchSavedDetachedItems = [];
@@ -2424,6 +2387,8 @@ export async function runDaemon({
       await pushAccountsToAllSessions({ busy: true, status: raw.statusText });
 
       const prevIdsBeforeReturn = new Set(attached.keys());
+      const frontBeforeReturn = process.platform === 'darwin' ? getMacFrontmostBundleId() : '';
+      const returnInBackground = Boolean(frontBeforeReturn && !isAntigravityBundleId(frontBeforeReturn));
       switchInFlight = true;
       let failedReturnError = '';
       try {
@@ -2433,6 +2398,7 @@ export async function runDaemon({
           accountsFile: paths.accountsFile,
           appSupportDir: paths.appSupportDir,
           channel,
+          background: returnInBackground,
         });
       } catch (err) {
         failedReturnError = String(err?.message || '切回原账号失败');
@@ -2441,22 +2407,16 @@ export async function runDaemon({
         switchInFlight = false;
         targetAttachTracker.reset();
       }
-      const savedDetached = batchSavedDetachedItems;
-      const savedMains = batchSavedMainItems;
-      const savedFocusTarget = batchSavedFocusTarget;
-      const savedMainCount = batchSavedExpectedMainCount;
-      batchSavedDetachedItems = [];
-      batchSavedMainItems = [];
-      batchSavedFocusTarget = null;
-      batchSavedExpectedMainCount = 0;
-      if (!failedReturnError && (savedDetached.length > 0 || savedMains.length > 0 || savedFocusTarget)) {
-        schedulePostRestartRestore({
-          items: savedDetached,
-          mainItems: savedMains,
-          focusTarget: savedFocusTarget,
-          expectedMainCount: savedMainCount,
+      if (!failedReturnError) {
+        consumeAndRestoreBatchWindows({
           prevTargetIds: prevIdsBeforeReturn,
+          inBackground: returnInBackground,
         });
+      } else {
+        batchSavedDetachedItems = [];
+        batchSavedMainItems = [];
+        batchSavedFocusTarget = null;
+        batchSavedExpectedMainCount = 0;
       }
 
       const finished = batchStore.markFinished({ failedReturnError });
@@ -2515,6 +2475,14 @@ export async function runDaemon({
       await pushBatchKeepAliveToAllSessions();
       await pushAccountsToAllSessions({ busy: true, status: raw.statusText });
 
+      const isFinalOriginSwitch = Boolean(item.isOrigin && nextIndex === raw.items.length - 1);
+      const prevIdsBeforeFinalOrigin = isFinalOriginSwitch ? new Set(attached.keys()) : null;
+      const frontBeforeFinalOrigin =
+        isFinalOriginSwitch && process.platform === 'darwin' ? getMacFrontmostBundleId() : '';
+      const switchInBackground = isFinalOriginSwitch
+        ? Boolean(frontBeforeFinalOrigin && !isAntigravityBundleId(frontBeforeFinalOrigin))
+        : true;
+
       switchInFlight = true;
       let switchError = '';
       try {
@@ -2524,6 +2492,7 @@ export async function runDaemon({
           accountsFile: paths.accountsFile,
           appSupportDir: paths.appSupportDir,
           channel,
+          background: switchInBackground,
         });
         raw.switchedAwayOnce = true;
       } catch (err) {
@@ -2532,6 +2501,13 @@ export async function runDaemon({
       } finally {
         switchInFlight = false;
         targetAttachTracker.reset();
+      }
+
+      if (isFinalOriginSwitch && !switchError) {
+        consumeAndRestoreBatchWindows({
+          prevTargetIds: prevIdsBeforeFinalOrigin,
+          inBackground: switchInBackground,
+        });
       }
 
       if (raw.cancelRequested || stopping) {
@@ -2656,6 +2632,7 @@ export async function runDaemon({
         accounts,
         activeEmail,
         liveProfile: profile,
+        liveQuota: msg?.quota || null,
         getKeepAliveState: (email) => keepAliveManager.getState(email),
         includeClaude,
       });
@@ -3430,7 +3407,6 @@ export async function runDaemon({
     );
     await pushDetachedWindowsToAllSessions();
     await checkBatchKeepAliveTimeouts();
-    await maybeDispatchKeepAliveCleanup();
     maybeRunPendingDetachedRestore();
     return { liveCount: liveIds.size, attachedCount: attached.size };
   };

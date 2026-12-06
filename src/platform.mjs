@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -483,12 +483,99 @@ export function sanitizeAppLaunchEnv(env = process.env) {
   return cleaned;
 }
 
+export function isAntigravityBundleId(bundleId = '') {
+  const low = String(bundleId || '').trim().toLowerCase();
+  return (
+    low === 'com.google.antigravity' ||
+    low.startsWith('com.google.antigravity.') ||
+    low === 'com.git-blame-cat.antigravity-quota-injector'
+  );
+}
+
+function parseLsappinfoBundleId(stdout = '') {
+  const match = String(stdout || '').match(/bundleID="([^"]+)"/i);
+  return match ? String(match[1] || '').trim() : '';
+}
+
+export function getMacFrontmostBundleId({
+  platform = process.platform,
+  spawnSyncFn = spawnSync,
+} = {}) {
+  if (platform !== 'darwin') return '';
+  try {
+    const frontRes = spawnSyncFn('/usr/bin/lsappinfo', ['front'], {
+      encoding: 'utf8',
+      timeout: 1500,
+    });
+    const asn = String(frontRes?.stdout || '').trim();
+    if (!asn) return '';
+    const infoRes = spawnSyncFn('/usr/bin/lsappinfo', ['info', '-only', 'bundleid', asn], {
+      encoding: 'utf8',
+      timeout: 1500,
+    });
+    return parseLsappinfoBundleId(infoRes?.stdout);
+  } catch {
+    return '';
+  }
+}
+
+export function getMacFrontmostBundleIdAsync({
+  platform = process.platform,
+  execFileFn = execFile,
+} = {}) {
+  if (platform !== 'darwin') return Promise.resolve('');
+  return new Promise((resolve) => {
+    try {
+      execFileFn('/usr/bin/lsappinfo', ['front'], { encoding: 'utf8', timeout: 1200 }, (err, stdout) => {
+        const asn = !err ? String(stdout || '').trim() : '';
+        if (!asn) {
+          resolve('');
+          return;
+        }
+        try {
+          execFileFn(
+            '/usr/bin/lsappinfo',
+            ['info', '-only', 'bundleid', asn],
+            { encoding: 'utf8', timeout: 1200 },
+            (infoErr, infoOut) => {
+              resolve(infoErr ? '' : parseLsappinfoBundleId(infoOut));
+            }
+          );
+        } catch {
+          resolve('');
+        }
+      });
+    } catch {
+      resolve('');
+    }
+  });
+}
+
+export function restoreMacFrontmostBundleId(
+  bundleId,
+  { platform = process.platform, spawnFn = spawn } = {}
+) {
+  const id = String(bundleId || '').trim();
+  if (platform !== 'darwin' || !id || isAntigravityBundleId(id)) return false;
+  try {
+    const child = spawnFn('open', ['-b', id], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child?.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function launchAntigravityExecutable({
   channel = 'stable',
   platform = process.platform,
   env = process.env,
   homedir = os.homedir(),
   stateDir = '',
+  background = false,
   spawnFn = spawn,
   spawnSyncFn = spawnSync,
   existsSyncFn = fs.existsSync,
@@ -518,7 +605,10 @@ export function launchAntigravityExecutable({
   }
 
   if (platform === 'darwin') {
-    const child = spawnFn('open', ['-a', exePath, '--args', ...ANTIGRAVITY_REMOTE_DEBUGGING_ARGS], {
+    const openArgs = background
+      ? ['-g', '-j', '-a', exePath, '--args', ...ANTIGRAVITY_REMOTE_DEBUGGING_ARGS]
+      : ['-a', exePath, '--args', ...ANTIGRAVITY_REMOTE_DEBUGGING_ARGS];
+    const child = spawnFn('open', openArgs, {
       detached: true,
       stdio: 'ignore',
       env: cleanEnv,
@@ -528,12 +618,13 @@ export function launchAntigravityExecutable({
   }
 
   if (platform === 'win32') {
-    // Launch via ShellExecute (Start-Process -WindowStyle Normal) so a hidden wscript/node launcher
+    // Launch via ShellExecute (Start-Process -WindowStyle Normal/Minimized) so a hidden wscript/node launcher
     // never passes SW_HIDE into Antigravity's initial window state.
     const argList = ANTIGRAVITY_REMOTE_DEBUGGING_ARGS.map(
       (a) => `'${escapePowerShellSingleQuoted(a)}'`
     ).join(', ');
-    const psScript = `Start-Process -FilePath '${escapePowerShellSingleQuoted(exePath)}' -ArgumentList @(${argList}) -WindowStyle Normal`;
+    const winStyle = background ? 'Minimized' : 'Normal';
+    const psScript = `Start-Process -FilePath '${escapePowerShellSingleQuoted(exePath)}' -ArgumentList @(${argList}) -WindowStyle ${winStyle}`;
     const res = spawnSyncFn(
       'powershell.exe',
       [

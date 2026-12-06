@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { isThirdPartyQuotaPoolKey } from './formatting.mjs';
+import {
+  classifyQuotaGroupKeepAlive,
+  evaluateQuotaPoolKeepAlive,
+  isThirdPartyQuotaPoolKey,
+} from './formatting.mjs';
 
 export function hasPaidSubscription(account) {
   const plan = String(account?.planName || '').trim();
@@ -16,16 +20,44 @@ export function hasEnabledKeepAliveSwitch(keepAliveState, { includeClaude = true
   });
 }
 
+function originNeedsLiveWakeup({ liveQuota, kaState, includeClaude = true, nowMs = Date.now() } = {}) {
+  const groups = Array.isArray(liveQuota?.groups) ? liveQuota.groups : null;
+  if (!groups || groups.length === 0) return true;
+  const pools = kaState?.pools && typeof kaState.pools === 'object' ? kaState.pools : {};
+  let checkedEnabledPool = false;
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    const plan = classifyQuotaGroupKeepAlive(g);
+    if (!plan) continue;
+    if (!includeClaude && isThirdPartyQuotaPoolKey(plan.poolKey)) continue;
+    const poolCfg = pools[plan.poolKey];
+    if (!poolCfg?.enabled) continue;
+    checkedEnabledPool = true;
+    const evalRes = evaluateQuotaPoolKeepAlive({
+      group: g,
+      enabled: true,
+      poolState: { ...poolCfg, lastTriggeredAt: 0, backoffUntil: 0, inFlight: false },
+      nowMs,
+    });
+    if (evalRes.eligible) return true;
+  }
+  return !checkedEnabledPool;
+}
+
 /**
  * Plan a batch switch-and-wake queue covering subscribed accounts that have at least one
- * keep-alive switch enabled, without pre-filtering by local quota snapshots.
+ * keep-alive switch enabled. Skips the active origin account when its live quota is already
+ * counting down, randomizes non-origin accounts, and places a needing-wakeup origin last so
+ * returning to origin and waking it happen in one step.
  */
 export function planBatchKeepAliveRun({
   accounts = [],
   activeEmail = '',
   liveProfile = null,
+  liveQuota = null,
   getKeepAliveState,
   includeClaude = true,
+  nowMs = Date.now(),
 } = {}) {
   const list = Array.isArray(accounts) ? accounts : [];
   const normActive = String(activeEmail || '').trim().toLowerCase();
@@ -46,6 +78,7 @@ export function planBatchKeepAliveRun({
   const originTargets = [];
   const otherTargets = [];
   let paidCount = 0;
+  let originSkippedAlreadyActive = false;
 
   for (let i = 0; i < list.length; i++) {
     const acct = list[i];
@@ -59,6 +92,18 @@ export function planBatchKeepAliveRun({
     paidCount += 1;
     const kaState = typeof getKeepAliveState === 'function' ? getKeepAliveState(acct.email) : null;
     if (!hasEnabledKeepAliveSwitch(kaState, { includeClaude })) {
+      continue;
+    }
+    if (
+      isOrigin &&
+      !originNeedsLiveWakeup({
+        liveQuota: liveQuota || acct.quotaSnapshot,
+        kaState,
+        includeClaude,
+        nowMs,
+      })
+    ) {
+      originSkippedAlreadyActive = true;
       continue;
     }
     const target = {
@@ -79,10 +124,12 @@ export function planBatchKeepAliveRun({
     const j = Math.floor(Math.random() * (i + 1));
     [otherTargets[i], otherTargets[j]] = [otherTargets[j], otherTargets[i]];
   }
-  const targets = [...originTargets, ...otherTargets];
+  // Place origin last when other targets exist so switching back to origin wakes it in one step.
+  const targets = [...otherTargets, ...originTargets];
   if (targets.length === 0) {
-    const error =
-      paidCount === 0
+    const error = originSkippedAlreadyActive
+      ? '当前账号已在计时中，无需唤醒'
+      : paidCount === 0
         ? '暂无有订阅的账号可执行唤醒（Free/无订阅账号已自动跳过）'
         : '没有已开启唤醒开关的账号，请先在对应账号中开启唤醒开关';
     return { ok: false, error, originAccount, targets: [] };
@@ -96,12 +143,18 @@ export function computeBatchEligibleSummary({
   activeEmail = '',
   getKeepAliveState,
   includeClaude = true,
+  nowMs = Date.now(),
 } = {}) {
   const list = Array.isArray(accounts) ? accounts : [];
   const normActive = String(activeEmail || '').trim().toLowerCase();
+  const originAccount =
+    list.find((a) => Boolean(a?.active)) ||
+    (normActive ? list.find((a) => String(a?.email || '').trim().toLowerCase() === normActive) : null) ||
+    null;
   let eligibleCount = 0;
   let paidCount = 0;
   let skippedFreeCount = 0;
+  let originSkippedAlreadyActive = false;
 
   for (let i = 0; i < list.length; i++) {
     const acct = list[i];
@@ -112,22 +165,36 @@ export function computeBatchEligibleSummary({
     }
     paidCount += 1;
     const kaState = typeof getKeepAliveState === 'function' ? getKeepAliveState(acct.email) : null;
-    if (hasEnabledKeepAliveSwitch(kaState, { includeClaude })) {
-      eligibleCount += 1;
+    if (!hasEnabledKeepAliveSwitch(kaState, { includeClaude })) {
+      continue;
     }
+    const isOrigin = Boolean(originAccount && acct.id === originAccount.id);
+    if (
+      isOrigin &&
+      acct.quotaSnapshot &&
+      !originNeedsLiveWakeup({
+        liveQuota: acct.quotaSnapshot,
+        kaState,
+        includeClaude,
+        nowMs,
+      })
+    ) {
+      originSkippedAlreadyActive = true;
+      continue;
+    }
+    eligibleCount += 1;
   }
 
-  const originExists = Boolean(
-    list.find((a) => Boolean(a?.active)) ||
-      (normActive ? list.find((a) => String(a?.email || '').trim().toLowerCase() === normActive) : null)
-  );
+  const originExists = Boolean(originAccount);
 
   const note =
     eligibleCount > 0
-      ? `依次切换 ${eligibleCount} 个已开唤醒开关的订阅账号，逐一实查并唤醒后切回当前账号`
-      : paidCount === 0
-        ? `暂无有订阅的账号可执行一键唤醒${skippedFreeCount > 0 ? `（已跳过 ${skippedFreeCount} 个无订阅账号）` : ''}`
-        : '请先在订阅账号的配额面板中开启至少一个「唤醒」开关';
+      ? `随机顺序依次切换 ${eligibleCount} 个待唤醒订阅账号，逐一实查并唤醒后回到当前账号`
+      : originSkippedAlreadyActive
+        ? '当前账号已在计时中，无需唤醒'
+        : paidCount === 0
+          ? `暂无有订阅的账号可执行一键唤醒${skippedFreeCount > 0 ? `（已跳过 ${skippedFreeCount} 个无订阅账号）` : ''}`
+          : '请先在订阅账号的配额面板中开启至少一个「唤醒」开关';
 
   return { eligibleCount, paidCount, skippedFreeCount, originExists, note };
 }
@@ -187,11 +254,12 @@ export function createBatchKeepAliveStore() {
   };
 
   const start = ({ originAccount, targets, nowMs = Date.now() }) => {
+    const list = Array.isArray(targets) ? [...targets] : [];
     state = {
       active: true,
       visible: true,
       runId: crypto.randomUUID(),
-      phase: targets[0]?.isOrigin ? 'waiting_ready' : 'switching',
+      phase: list[0]?.isOrigin ? 'waiting_ready' : 'switching',
       originAccountId: originAccount.id,
       originEmail: originAccount.email,
       currentIndex: 0,
@@ -204,11 +272,11 @@ export function createBatchKeepAliveStore() {
       finishedAt: 0,
       allSucceeded: false,
       activePoolLabel: '',
-      statusText: targets[0]?.isOrigin
-        ? `准备原地唤醒 ${targets[0].email}…`
-        : `正在切换至 ${targets[0]?.email || ''}…`,
+      statusText: list[0]?.isOrigin
+        ? `准备原地唤醒 ${list[0].email}…`
+        : `正在切换至 ${list[0]?.email || ''}…`,
       summaryText: '',
-      items: targets.map((t, idx) => ({
+      items: list.map((t, idx) => ({
         accountId: t.accountId,
         email: t.email,
         planName: t.planName || '',

@@ -8,8 +8,12 @@ import {
   encodePowerShellCommand,
   escapePowerShellSingleQuoted,
   findRunningAntigravityPids,
+  getMacFrontmostBundleId,
+  getMacFrontmostBundleIdAsync,
+  isAntigravityBundleId,
   launchAntigravityExecutable,
   quitAndWaitAntigravityProcesses,
+  restoreMacFrontmostBundleId,
 } from './platform.mjs';
 
 const KEYCHAIN_SERVICE = 'gemini';
@@ -749,8 +753,8 @@ export async function quitAndWaitAntigravity({ channel = 'stable', timeoutMs = 8
   return quitAndWaitAntigravityProcesses({ channel, timeoutMs });
 }
 
-export function launchAntigravityApp({ channel = 'stable', stateDir = '' } = {}) {
-  const res = launchAntigravityExecutable({ channel, stateDir });
+export function launchAntigravityApp({ channel = 'stable', stateDir = '', background = false } = {}) {
+  const res = launchAntigravityExecutable({ channel, stateDir, background });
   if (!res.launched) {
     throw new Error(res.reason || '未找到 Antigravity 应用');
   }
@@ -768,17 +772,67 @@ export async function waitForAntigravityLaunch({ channel = 'stable', timeoutMs =
   return false;
 }
 
+let cancelActiveMacFocusGuard = null;
+
+function scheduleMacFocusGuard(prevBundleId) {
+  if (cancelActiveMacFocusGuard) {
+    cancelActiveMacFocusGuard();
+    cancelActiveMacFocusGuard = null;
+  }
+  if (!prevBundleId || isAntigravityBundleId(prevBundleId)) return;
+  const deadline = Date.now() + 3600;
+  let restoredCount = 0;
+  let stopped = false;
+  let timer = null;
+
+  const stop = () => {
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (cancelActiveMacFocusGuard === stop) {
+      cancelActiveMacFocusGuard = null;
+    }
+  };
+  cancelActiveMacFocusGuard = stop;
+
+  const step = async () => {
+    if (stopped) return;
+    const cur = await getMacFrontmostBundleIdAsync();
+    if (stopped) return;
+    if (cur && isAntigravityBundleId(cur)) {
+      restoreMacFrontmostBundleId(prevBundleId);
+      restoredCount += 1;
+    }
+    if (Date.now() >= deadline || restoredCount >= 5) {
+      stop();
+      return;
+    }
+    timer = setTimeout(() => {
+      void step();
+    }, 150);
+    timer.unref?.();
+  };
+
+  timer = setTimeout(() => {
+    void step();
+  }, 150);
+  timer.unref?.();
+}
+
 async function relaunchAntigravityWithRetry({
   channel = 'stable',
   stateDir = '',
+  background = false,
   launchFn = launchAntigravityApp,
   waitLaunchFn = waitForAntigravityLaunch,
 } = {}) {
-  launchFn({ channel, stateDir });
+  launchFn({ channel, stateDir, background });
   const firstOk = await waitLaunchFn({ channel, timeoutMs: 4000 });
   if (firstOk) return true;
   await new Promise((r) => setTimeout(r, 600));
-  launchFn({ channel, stateDir });
+  launchFn({ channel, stateDir, background });
   return Boolean(await waitLaunchFn({ channel, timeoutMs: 6000 }));
 }
 
@@ -787,6 +841,7 @@ export async function switchAccountWithRestart({
   accountsFile,
   appSupportDir,
   channel = 'stable',
+  background = false,
   currentProfile = null,
   currentQuota = null,
   platform = process.platform,
@@ -822,12 +877,24 @@ export async function switchAccountWithRestart({
     throw new Error('目标账号快照不存在或已损坏');
   }
 
+  let prevFrontBundleId =
+    background && platform === 'darwin' ? getMacFrontmostBundleId({ platform }) : '';
+
   const exited = await quitFn({ channel });
   if (!exited) {
     try {
-      launchFn({ channel, stateDir });
+      launchFn({ channel, stateDir, background });
     } catch {}
     throw new Error('Antigravity 未能及时退出，已取消写入凭据');
+  }
+
+  // If user initiated batch wakeup from inside Antigravity, re-sample the underlying frontmost app
+  // right after Antigravity exits so step 0 also avoids stealing focus on relaunch.
+  if (background && platform === 'darwin' && (!prevFrontBundleId || isAntigravityBundleId(prevFrontBundleId))) {
+    const afterQuitFront = getMacFrontmostBundleId({ platform });
+    if (afterQuitFront && !isAntigravityBundleId(afterQuitFront)) {
+      prevFrontBundleId = afterQuitFront;
+    }
   }
 
   try {
@@ -840,11 +907,15 @@ export async function switchAccountWithRestart({
   const relaunched = await relaunchAntigravityWithRetry({
     channel,
     stateDir,
+    background,
     launchFn,
     waitLaunchFn,
   });
   if (!relaunched) {
     throw new Error('账号凭据已切换，但自动重新打开 Antigravity 超时，请手动启动注入器打开');
+  }
+  if (background && platform === 'darwin' && prevFrontBundleId) {
+    scheduleMacFocusGuard(prevFrontBundleId);
   }
   return applied;
 }

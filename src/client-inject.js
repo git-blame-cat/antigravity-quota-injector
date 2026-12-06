@@ -259,18 +259,19 @@
     wasComposerBusy: false,
     clientModelConfigs: [],
     acctDrag: null,
-    keepAliveState: { accountId: '', pools: {}, pendingDeletes: [], hiddenCascadeIds: [] },
+    keepAliveState: { accountId: '', pools: {}, hiddenCascadeIds: [] },
     keepAliveClaims: new Map(),
     keepAliveDeadlineTimer: null,
-    keepAliveCleanupRunning: false,
     keepAliveAutoSweepRunning: false,
     keepAliveAutoSweepPending: false,
     keepAliveRunningPools: new Set(),
     keepAliveResetJitterByTs: new Map(),
     keepAlivePoolWakeAfterByKey: new Map(),
     lastKeepAlivePrompt: '',
+    recentKeepAlivePrompts: [],
     activeKeepAliveCids: new Set(),
     hiddenKeepAliveCids: new Set(),
+    purgingKeepAliveFromRedux: false,
     localViewedAtById: Object.create(null),
     localUserInputAtById: Object.create(null),
     localRenamedTitleById: Object.create(null),
@@ -8457,7 +8458,7 @@
     }
   }
 
-  function claimKeepAliveFromDaemon({ poolKey, manual = false }) {
+  function claimKeepAliveFromDaemon({ poolKey, manual = false, cascadeId = '' }) {
     if (typeof window.__aqKeepAliveAction !== 'function') {
       return Promise.resolve({ allowed: false, reason: 'unavailable' });
     }
@@ -8471,7 +8472,7 @@
         clearTimeout(timer);
         resolve(res || { allowed: false, reason: 'empty' });
       });
-      sendKeepAliveAction({ type: 'claim', requestId, poolKey, manual });
+      sendKeepAliveAction({ type: 'claim', requestId, poolKey, manual, cascadeId });
     });
   }
 
@@ -8499,24 +8500,42 @@
   }
 
   const KEEP_ALIVE_PROMPTS = [
-    'ok',
-    'ping',
-    'hello',
-    'hey',
-    'hi there',
-    'ready?',
-    'status check',
-    'test',
-    'just checking',
-    'say ok',
-    'reply ok',
-    'one word: ready',
-    'confirm ready',
-    'quick check',
-    'still here?',
-    'are you ready?',
-    'reply with yes',
-    'ping check',
+    '你好',
+    '在吗',
+    '你好，准备开始写代码了',
+    '早上好，先打个招呼',
+    'HTTP 304 是什么意思？一句话说明',
+    'TCP 三次握手和四次挥手的核心区别是什么？一句话概括',
+    'git stash 和 git reset 的主要区别是什么？简短说下',
+    'JSON 和 YAML 各自最适合什么场景？一句话',
+    'UTF-8 和 UTF-16 最核心的差异是什么？一句话回答',
+    'REST 和 GraphQL 的主要区别是什么？简短回答',
+    'Redis 的持久化方式有哪些？一句话列出来',
+    'SQL 里 INNER JOIN 和 LEFT JOIN 区别是什么？一句话',
+    'HTTP 和 HTTPS 默认端口分别是多少？',
+    'Linux 下 chmod 755 代表什么权限？一句话',
+    '进程和线程最核心的区别是什么？一句话概括',
+    '幂等性在接口设计里是什么意思？一句话说明',
+    '哈希冲突常见的解决办法有哪些？简短说下',
+    '什么是死锁？一句话解释',
+    'OAuth2 里 Access Token 和 Refresh Token 有啥区别？一句话',
+    'Docker 镜像和容器的区别是什么？一句话',
+    '什么是正向代理和反向代理？一句话区分',
+    'DNS 解析默认用 TCP 还是 UDP？简短回答',
+    '数据库的 ACID 分别指什么？一句话',
+    '什么是乐观锁和悲观锁？一句话概括',
+    'JavaScript 里 == 和 === 的区别是什么？一句话',
+    'Python 中 list 和 tuple 的核心区别是什么？一句话',
+    'CSS 里 flex 和 grid 各自擅长什么布局？一句话',
+    'Hi, just getting started for the day.',
+    'Quick question: what does HTTP 429 mean in one sentence?',
+    'In one sentence, what is the difference between PUT and PATCH?',
+    'Briefly, what does idempotent mean in API design?',
+    'In one line, what is the difference between a mutex and a semaphore?',
+    'What is the default port for PostgreSQL?',
+    'In one sentence, what is CORS?',
+    'What does the -f flag do in tail -f?',
+    'Briefly, what is a CDN used for?',
   ];
   const KEEP_ALIVE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -8534,18 +8553,18 @@
 
   function pickKeepAlivePrompt() {
     if (KEEP_ALIVE_PROMPTS.length === 1) return KEEP_ALIVE_PROMPTS[0];
-    let idx = randomIntBetween(0, KEEP_ALIVE_PROMPTS.length - 1);
-    if (KEEP_ALIVE_PROMPTS[idx] === state.lastKeepAlivePrompt) {
-      idx = (idx + randomIntBetween(1, KEEP_ALIVE_PROMPTS.length - 1)) % KEEP_ALIVE_PROMPTS.length;
-    }
-    const chosen = KEEP_ALIVE_PROMPTS[idx];
+    const recent = Array.isArray(state.recentKeepAlivePrompts) ? state.recentKeepAlivePrompts : [];
+    const candidates = KEEP_ALIVE_PROMPTS.filter((p) => !recent.includes(p));
+    const pool = candidates.length > 0 ? candidates : KEEP_ALIVE_PROMPTS;
+    const chosen = pool[randomIntBetween(0, pool.length - 1)];
     state.lastKeepAlivePrompt = chosen;
+    state.recentKeepAlivePrompts = [...recent.slice(-7), chosen];
     return chosen;
   }
 
   function getKeepAliveResetJitterMs(resetTs, nowMs = Date.now()) {
     const ts = Number(resetTs);
-    if (!Number.isFinite(ts) || ts <= 0) return 20_000;
+    if (!Number.isFinite(ts) || ts <= 0) return 60_000;
     const cached = state.keepAliveResetJitterByTs.get(ts);
     if (cached !== undefined) return cached;
     if (state.keepAliveResetJitterByTs.size > 40) {
@@ -8555,7 +8574,8 @@
         }
       }
     }
-    const jitter = randomIntBetween(20_000, 110_000);
+    // Wide organic post-reset delay (+45s..+6m) to avoid tight machine-like reset spikes.
+    const jitter = randomIntBetween(45_000, 360_000);
     state.keepAliveResetJitterByTs.set(ts, jitter);
     return jitter;
   }
@@ -8565,13 +8585,6 @@
     const nextHidden = new Set();
     for (const cid of state.activeKeepAliveCids) {
       const low = String(cid || '').trim().toLowerCase();
-      if (KEEP_ALIVE_UUID_RE.test(low)) nextHidden.add(low);
-    }
-    const pending = Array.isArray(state.keepAliveState?.pendingDeletes)
-      ? state.keepAliveState.pendingDeletes
-      : [];
-    for (let i = 0; i < pending.length; i++) {
-      const low = String(pending[i]?.cascadeId || '').trim().toLowerCase();
       if (KEEP_ALIVE_UUID_RE.test(low)) nextHidden.add(low);
     }
     const globalHidden = Array.isArray(state.keepAliveState?.hiddenCascadeIds)
@@ -8625,103 +8638,12 @@
       }
     }
 
+    if (nextHidden.size > 0 && !state.disposed) {
+      purgeHiddenKeepAliveFromRedux(findNativeReduxStore());
+    }
+
     if ((changed || purgedCached) && !state.disposed) {
       scheduleRender({ sidebar: true });
-    }
-  }
-
-  async function runKeepAliveCleanupSweep({ forceBatch = false, maxCount = Infinity } = {}) {
-    if (state.disposed || state.keepAliveCleanupRunning) return;
-    if (!forceBatch && state.batchKeepAlive?.active) return;
-    const liveEmail = resolveActiveAccountEmail().toLowerCase();
-    const stateEmail = String(state.keepAliveState?.accountId || '').trim().toLowerCase();
-    if (!liveEmail || !stateEmail || liveEmail !== stateEmail) return;
-
-    const pending = Array.isArray(state.keepAliveState?.pendingDeletes)
-      ? state.keepAliveState.pendingDeletes
-      : [];
-    if (pending.length === 0) return;
-
-    const nowMs = Date.now();
-    let matured = [];
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      const cid = String(item?.cascadeId || '').trim().toLowerCase();
-      const afterAt = Number(item?.deleteAfterAt) || 0;
-      if (KEEP_ALIVE_UUID_RE.test(cid) && afterAt > 0 && nowMs >= afterAt) {
-        matured.push({ cascadeId: cid, deleteAfterAt: afterAt });
-      }
-    }
-    if (matured.length === 0) return;
-    if (Number.isFinite(maxCount) && maxCount > 0 && matured.length > maxCount) {
-      matured = matured.slice(0, maxCount);
-    }
-
-    state.keepAliveCleanupRunning = true;
-    const cleanedIds = [];
-    try {
-      const csrf = getLsCsrfToken();
-      const headers = {
-        'Content-Type': 'application/json',
-        ...(csrf ? { 'x-codeium-csrf-token': csrf } : {}),
-      };
-      for (let i = 0; i < matured.length; i++) {
-        if (state.disposed || state.batchKeepAlive?.cancelRequested) break;
-        if (!forceBatch && state.batchKeepAlive?.active) break;
-        if (resolveActiveAccountEmail().toLowerCase() !== stateEmail) break;
-        if (i > 0) {
-          await sleepRandomMs(1500, 4000);
-          if (state.disposed || state.batchKeepAlive?.cancelRequested) break;
-          if (!forceBatch && state.batchKeepAlive?.active) break;
-          if (resolveActiveAccountEmail().toLowerCase() !== stateEmail) break;
-        }
-        const entry = matured[i];
-        let done = false;
-        try {
-          const delRes = await fetch('/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ cascadeId: entry.cascadeId }),
-          });
-          if (delRes.ok || delRes.status === 404) {
-            done = true;
-          } else {
-            const errBody = await delRes.text().catch(() => '');
-            if (/not\s*found|does\s*not\s*exist|unknown/i.test(errBody)) {
-              done = true;
-            }
-          }
-        } catch {}
-        if (!done && Date.now() - entry.deleteAfterAt > 24 * 3600_000) {
-          done = true;
-        }
-        if (done) {
-          cleanedIds.push(entry.cascadeId);
-        }
-      }
-      if (!state.disposed && (cleanedIds.length > 0 || matured.length > 0)) {
-        if (cleanedIds.length > 0) {
-          const dropSet = new Set(cleanedIds);
-          if (Array.isArray(state.keepAliveState?.pendingDeletes)) {
-            state.keepAliveState.pendingDeletes = state.keepAliveState.pendingDeletes.filter(
-              (it) => !dropSet.has(String(it?.cascadeId || '').trim().toLowerCase()),
-            );
-          }
-          if (Array.isArray(state.keepAliveState?.hiddenCascadeIds)) {
-            state.keepAliveState.hiddenCascadeIds = state.keepAliveState.hiddenCascadeIds.filter(
-              (id) => !dropSet.has(String(id || '').trim().toLowerCase()),
-            );
-          }
-          syncHiddenKeepAliveState();
-        }
-        sendKeepAliveAction({
-          type: 'cleanup-done',
-          cascadeIds: cleanedIds,
-          hasErrors: cleanedIds.length < matured.length,
-        });
-      }
-    } finally {
-      state.keepAliveCleanupRunning = false;
     }
   }
 
@@ -8756,7 +8678,7 @@
       const acctPrefix = `${acctId}|`;
       for (const [key, wakeAt] of state.keepAlivePoolWakeAfterByKey.entries()) {
         if (!key.startsWith(acctPrefix)) continue;
-        if (wakeAt > nowMs && wakeAt - nowMs <= 180_000) {
+        if (wakeAt > nowMs && wakeAt - nowMs <= 420_000) {
           if (!earliestTriggerAt || wakeAt < earliestTriggerAt) {
             earliestTriggerAt = wakeAt;
           }
@@ -8765,7 +8687,7 @@
     }
 
     if (earliestTriggerAt > nowMs) {
-      // Randomized post-reset trigger window (+20s..+110s) avoids rigid wall-clock deadline spikes.
+      // Randomized post-reset trigger window (+45s..+6m) avoids rigid wall-clock deadline spikes.
       const delayMs = Math.max(1000, Math.min(earliestTriggerAt - nowMs, 2_147_483_647));
       state.keepAliveDeadlineTimer = setTimeout(() => {
         state.keepAliveDeadlineTimer = null;
@@ -8797,15 +8719,16 @@
       return { ok: false, error: '未匹配到该分组的模型' };
     }
 
-    const claim = await claimKeepAliveFromDaemon({ poolKey, manual });
-    if (!claim?.allowed) return { ok: false, error: claim?.reason || '唤醒未获准' };
-
-    const runId = String(claim.runId || '');
     const cascadeId =
       typeof crypto?.randomUUID === 'function'
         ? crypto.randomUUID()
         : `${Date.now().toString(16)}-0000-4000-8000-${Math.random().toString(16).slice(2).padEnd(12, '0').slice(0, 12)}`;
     const cidLower = cascadeId.toLowerCase();
+
+    const claim = await claimKeepAliveFromDaemon({ poolKey, manual, cascadeId: cidLower });
+    if (!claim?.allowed) return { ok: false, error: claim?.reason || '唤醒未获准' };
+
+    const runId = String(claim.runId || '');
     state.keepAliveRunningPools.add(poolKey);
     state.activeKeepAliveCids.add(cidLower);
     syncHiddenKeepAliveState();
@@ -8845,7 +8768,6 @@
               planModel: model.modelId,
               toolConfig: {
                 forceDisableToolCalling: true,
-                autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_DENY_ALL',
               },
             },
             executorConfig: {
@@ -8915,14 +8837,7 @@
     } finally {
       state.keepAliveRunningPools.delete(poolKey);
       state.activeKeepAliveCids.delete(cidLower);
-      const deleteAfterAt = cascadeCreated ? Date.now() + randomIntBetween(45_000, 120_000) : 0;
       if (cascadeCreated) {
-        const curPending = Array.isArray(state.keepAliveState?.pendingDeletes)
-          ? state.keepAliveState.pendingDeletes
-          : [];
-        if (!curPending.some((it) => String(it?.cascadeId || '').toLowerCase() === cidLower)) {
-          state.keepAliveState.pendingDeletes = [...curPending, { cascadeId: cidLower, deleteAfterAt }];
-        }
         const curHidden = Array.isArray(state.keepAliveState?.hiddenCascadeIds)
           ? state.keepAliveState.hiddenCascadeIds
           : [];
@@ -8938,7 +8853,7 @@
         ok,
         modelLabel: model.label,
         error: errMsg,
-        ...(cascadeCreated ? { cascadeId: cidLower, deleteAfterAt } : {}),
+        ...(cascadeCreated ? { cascadeId: cidLower } : {}),
       });
       if (!state.disposed) {
         if (!skipPostRefresh) {
@@ -9252,7 +9167,7 @@
             continue;
           }
           if (wakeAttemptCount > 0) {
-            await sleepRandomMs(2000, 5500);
+            await sleepRandomMs(4000, 12000);
             const activeMid = state.batchKeepAlive;
             if (
               state.disposed ||
@@ -9289,9 +9204,8 @@
       if (wokenCount > 0) {
         await fetchQuota({ force: true, immediate: true, includeUserStatus: true });
       }
-      await runKeepAliveCleanupSweep({ forceBatch: true, maxCount: 2 });
       if (wokenCount > 0) {
-        await sleepRandomMs(1000, 2500);
+        await sleepRandomMs(4000, 10000);
       }
       if (
         state.disposed ||
@@ -9361,12 +9275,12 @@
         });
         if (evalRes.eligible) {
           const deferUntil = state.keepAlivePoolWakeAfterByKey.get(wakeKey) || 0;
-          if (deferUntil > nowMs && deferUntil - nowMs <= 180_000) {
+          if (deferUntil > nowMs && deferUntil - nowMs <= 420_000) {
             continue;
           }
           state.keepAlivePoolWakeAfterByKey.delete(wakeKey);
           if (triggeredAny) {
-            await sleepRandomMs(2000, 5500);
+            await sleepRandomMs(4000, 12000);
             if (state.disposed || state.batchKeepAlive?.active) break;
             if (resolveActiveAccountEmail().toLowerCase() !== acctId) break;
           }
@@ -15118,6 +15032,37 @@
     return null;
   }
 
+  function purgeHiddenKeepAliveFromRedux(store = state.nativeReduxStore) {
+    if (!store || state.purgingKeepAliveFromRedux || state.disposed) return false;
+    const hidden = state.hiddenKeepAliveCids;
+    if (!hidden || hidden.size === 0) return false;
+    const st = store.getState?.();
+    const sums = st?.trajectorySummaries?.summaries;
+    const ext = st?.trajectorySummaries?.externalSummaries;
+    if (!sums && !ext) return false;
+    const toDelete = [];
+    for (const cid of hidden) {
+      if (sums && Object.prototype.hasOwnProperty.call(sums, cid)) {
+        toDelete.push(cid);
+      } else if (ext && Object.prototype.hasOwnProperty.call(ext, cid)) {
+        toDelete.push(cid);
+      }
+    }
+    if (toDelete.length === 0 || typeof store.dispatch !== 'function') return false;
+    state.purgingKeepAliveFromRedux = true;
+    try {
+      store.dispatch({
+        type: 'trajectorySummaries/applyStreamBatch',
+        payload: { updates: [], deletes: toDelete },
+      });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      state.purgingKeepAliveFromRedux = false;
+    }
+  }
+
   function ensureReduxTrajectorySubscription(store) {
     if (!store || state.reduxUnsubscribe || state.disposed) return;
     try {
@@ -15126,17 +15071,23 @@
       state.lastReduxExtSummariesRef = st0.trajectorySummaries?.externalSummaries || null;
       state.lastReduxProjectsRef = st0.sidebarProjects?.projects || null;
       state.reduxUnsubscribe = store.subscribe(() => {
-        if (!isInstanceAlive()) return;
-        const st = store.getState?.() || {};
-        const sums = st.trajectorySummaries?.summaries || null;
-        const ext = st.trajectorySummaries?.externalSummaries || null;
+        if (!isInstanceAlive() || state.purgingKeepAliveFromRedux) return;
+        let st = store.getState?.() || {};
+        let sums = st.trajectorySummaries?.summaries || null;
+        let ext = st.trajectorySummaries?.externalSummaries || null;
         const projs = st.sidebarProjects?.projects || null;
-        if (
-          sums === state.lastReduxSummariesRef &&
-          ext === state.lastReduxExtSummariesRef &&
-          projs === state.lastReduxProjectsRef
-        ) {
+        const summaryChanged =
+          sums !== state.lastReduxSummariesRef || ext !== state.lastReduxExtSummariesRef;
+        if (!summaryChanged && projs === state.lastReduxProjectsRef) {
           return;
+        }
+        // Synchronously strip keep-alive cascadeIds before Antigravity's OS notification
+        // middleware reads `trajectorySummaries.summaries`, silencing both OS notifications
+        // and completion sounds without altering any server request.
+        if (summaryChanged && purgeHiddenKeepAliveFromRedux(store)) {
+          st = store.getState?.() || {};
+          sums = st.trajectorySummaries?.summaries || null;
+          ext = st.trajectorySummaries?.externalSummaries || null;
         }
         state.lastReduxSummariesRef = sums;
         state.lastReduxExtSummariesRef = ext;
@@ -20643,22 +20594,15 @@
           ? {
               accountId: incomingAcct,
               pools: payload.pools || {},
-              pendingDeletes: Array.isArray(payload.pendingDeletes) ? payload.pendingDeletes : [],
               hiddenCascadeIds: Array.isArray(payload.hiddenCascadeIds) ? payload.hiddenCascadeIds : [],
             }
-          : { accountId: '', pools: {}, pendingDeletes: [], hiddenCascadeIds: [] };
+          : { accountId: '', pools: {}, hiddenCascadeIds: [] };
       state.keepAliveLoaded = true;
       syncHiddenKeepAliveState();
       scheduleKeepAliveDeadlineTimer();
       syncQuotaTooltipKeepAliveInPlace();
       void maybeRunKeepAlives();
       void maybeExecuteBatchWakeStep();
-    } catch {}
-  };
-
-  window.__aqRunKeepAliveCleanup = function () {
-    try {
-      void runKeepAliveCleanupSweep();
     } catch {}
   };
 
@@ -22400,7 +22344,6 @@
       delete window.__aqRenderUsageStats;
       delete window.__aqRenderUpdate;
       delete window.__aqRenderKeepAlive;
-      delete window.__aqRunKeepAliveCleanup;
       delete window.__aqResolveKeepAliveClaim;
       delete window.__aqResolveThinkingTranslate;
       delete window.__aqRenderBatchKeepAlive;
