@@ -48,7 +48,23 @@ await cp(resolve(options.nodeLicense), resolve(resources, 'NODE_LICENSE.txt'));
 await writeFile(resolve(contents, 'Info.plist'), infoPlist(packageJson.version));
 
 execFileSync('/bin/chmod', ['755', executable, worker]);
-const signingIdentity = String(process.env.MACOS_SIGNING_IDENTITY || '-').trim() || '-';
+const DEFAULT_SIGNING_IDENTITY = 'Mac Development: Antigravity Quota Injector Self-Signed';
+
+function resolveSigningIdentity() {
+  const fromEnv = String(process.env.MACOS_SIGNING_IDENTITY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const out = execFileSync('/usr/bin/security', ['find-identity', '-p', 'codesigning'], {
+      encoding: 'utf8',
+    });
+    if (out.includes(`"${DEFAULT_SIGNING_IDENTITY}"`)) {
+      return DEFAULT_SIGNING_IDENTITY;
+    }
+  } catch {}
+  return '-';
+}
+
+const signingIdentity = resolveSigningIdentity();
 const signingKeychain = String(process.env.MACOS_SIGNING_KEYCHAIN || '').trim();
 const signTarget = (targetPath, extraArgs = []) => {
   const args = ['--force'];

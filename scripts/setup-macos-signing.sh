@@ -2,7 +2,7 @@
 set -euo pipefail
 
 EXPECTED_IDENTITY="Mac Development: Antigravity Quota Injector Self-Signed"
-EXPECTED_FINGERPRINT="37:93:A0:08:7E:43:9B:B5:7F:90:8A:F5:0C:A3:AA:6C:A3:1F:38:EC:03:32:A1:24:28:5D:34:87:88:7F:DA:0C"
+EXPECTED_FINGERPRINT="CA:EE:90:7B:15:4B:F0:97:B5:6A:43:F4:BD:5F:31:D2:7B:39:89:B5:DE:52:CF:E2:CD:0E:8F:82:12:55:61:06"
 
 if [[ -z "${MACOS_SIGNING_CERTIFICATE:-}" || -z "${MACOS_SIGNING_CERTIFICATE_PASSWORD:-}" ]]; then
   echo "macOS release signing secrets are not configured; falling back to ad-hoc signing."
