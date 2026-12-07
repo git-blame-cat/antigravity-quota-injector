@@ -12,6 +12,7 @@ const output = resolve(options.output);
 const nodeBinary = resolve(options.nodeBinary);
 const workDir = resolve(root, 'build', `sea-${process.platform}-${process.arch}`);
 const bundle = resolve(workDir, 'launcher.cjs');
+const clientBundle = resolve(workDir, 'client-inject.js');
 const configPath = resolve(workDir, 'sea-config.json');
 const blob = resolve(workDir, 'sea-prep.blob');
 
@@ -20,12 +21,27 @@ await mkdir(workDir, { recursive: true });
 await mkdir(dirname(output), { recursive: true });
 
 await build({
+  entryPoints: [resolve(root, 'src', 'client', 'index.js')],
+  outfile: clientBundle,
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'es2022',
+  loader: { '.css': 'text' },
+  sourcemap: false,
+  minify: true,
+  legalComments: 'none',
+  logLevel: 'error',
+});
+
+await build({
   entryPoints: [resolve(root, 'src', 'launcher.mjs')],
   outfile: bundle,
   bundle: true,
   platform: 'node',
   format: 'cjs',
   target: 'node22',
+  external: ['esbuild'],
   sourcemap: false,
   minify: true,
   legalComments: 'none',
@@ -44,10 +60,8 @@ await writeFile(
       useSnapshot: false,
       useCodeCache: false,
       assets: {
-        'formatting.mjs': resolve(root, 'src', 'formatting.mjs'),
-        'i18n-zh.mjs': resolve(root, 'src', 'i18n-zh.mjs'),
         'codex-theme.css': resolve(root, 'src', 'codex-theme.css'),
-        'client-inject.js': resolve(root, 'src', 'client-inject.js'),
+        'client-inject.js': clientBundle,
         'package.json': resolve(root, 'package.json'),
       },
     },

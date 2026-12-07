@@ -17,6 +17,7 @@ import {
   runDaemon,
 } from './daemon.mjs';
 import { getDefaultLogDir, getDefaultLogPath, installFileLogger } from './file-logger.mjs';
+import { writeJsonAtomicSync } from './json-store.mjs';
 import { endDevConsoleOnFormalTakeover } from './macos-dev-console.mjs';
 import {
   hasAntigravityRemoteDebuggingFlag,
@@ -299,14 +300,9 @@ async function runUpdatePreparation(version) {
 
 function writeLaunchStatusFile(statusFile, payload) {
   if (!statusFile) return;
-  const tmpFile = `${statusFile}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
-    fs.renameSync(tmpFile, statusFile);
+    writeJsonAtomicSync(statusFile, payload, { mode: null, pretty: false });
   } catch {
-    try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    } catch {}
     try {
       fs.writeFileSync(statusFile, JSON.stringify(payload), 'utf8');
     } catch {}
@@ -534,7 +530,11 @@ export async function runLauncher({
           console.log(
             `[launcher] ${req?.mode ?? 'unknown'} v${req?.version ?? 'unknown'} 请求复用当前实例`
           );
-          await runEnsureSingleFlight(readUserConfig(paths.stateDir));
+          const reuseEnsured = await runEnsureSingleFlight(readUserConfig(paths.stateDir));
+          // 若复用时由启动器重新冷启动了 Antigravity，则触发上次活跃窗口布局恢复
+          if (reuseEnsured?.ok && (reuseEnsured.launched || reuseEnsured.restarted)) {
+            daemonControls?.scheduleColdStartLayoutRestore?.();
+          }
           await daemonControls?.tickNow?.();
         },
       });
@@ -618,6 +618,7 @@ export async function runLauncher({
       channel: 'stable',
       followApp: true,
       skipKillExistingPid: true,
+      restoreLayoutOnColdStart: Boolean(ensured.launched || ensured.restarted),
       updateManager: updateProvider,
       onRegisterControls: (controls) => {
         daemonControls = controls;

@@ -1,21 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
+import { writeJsonAtomicSync } from './json-store.mjs';
 
 const STORE_VERSION = 1;
 const MAX_GROUP_NAME_LENGTH = 48;
 export const MAX_GROUP_DEPTH = 4;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function atomicWriteFile(filePath, content, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tmpPath, mode);
-  }
-  fs.renameSync(tmpPath, filePath);
-}
 
 function normalizeName(raw) {
   const name = String(raw || '').replace(/\s+/g, ' ').trim();
@@ -249,7 +239,7 @@ export function readConversationGroupsStore(filePath) {
 
 export function writeConversationGroupsStore(filePath, store) {
   const normalized = normalizeStore(store);
-  atomicWriteFile(filePath, `${JSON.stringify(normalized, null, 2)}\n`, 0o600);
+  writeJsonAtomicSync(filePath, normalized);
   return normalized;
 }
 

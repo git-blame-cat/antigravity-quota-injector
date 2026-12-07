@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -238,9 +238,27 @@ export async function applySelfUpdateAndRelaunch({
   }
 
   if (asset.platform === 'darwin') {
-    await rm(installedApp, { recursive: true, force: true });
-    await rename(prepared.stage, installedApp);
-    await verifyMacBundle(installedApp, asset, { execImpl, signal });
+    // 同目录双 rename 原子切换：先备份当前应用再移入新包，任何异常自动回滚并清理暂存目录
+    const backup = `${installedApp}.backup-${randomUUID()}`;
+    let movedOriginal = false;
+    let movedStage = false;
+    try {
+      await rename(installedApp, backup);
+      movedOriginal = true;
+      await rename(prepared.stage, installedApp);
+      movedStage = true;
+      await verifyMacBundle(installedApp, asset, { execImpl, signal });
+    } catch (err) {
+      if (movedStage) {
+        await rm(installedApp, { recursive: true, force: true }).catch(() => {});
+      }
+      if (movedOriginal) {
+        await rename(backup, installedApp).catch(() => {});
+      }
+      await rm(prepared.stage, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+    await rm(backup, { recursive: true, force: true }).catch(() => {});
 
     await onBeforeExit();
     await execImpl('/usr/bin/open', ['-n', installedApp], {

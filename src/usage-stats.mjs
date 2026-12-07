@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
+import { readJsonSyncSafe, writeJsonAtomic, writeJsonAtomicSync as writeJsonAtomicSyncRaw } from './json-store.mjs';
 import { getDbSignature, parseConversationUsageRecords } from './proto-metrics.mjs';
 import { normalizePricingModel } from './token-pricing.mjs';
 
@@ -27,7 +28,7 @@ const DELETED_DB_RETENTION_MS = 30 * 24 * 3600 * 1000;
 const DRIFT_MIN_DELTA_FRAC = 0.15;
 const DRIFT_COST_RATIO_THRESHOLD = 0.25;
 const MAX_HISTORY_PER_ACCOUNT = 240;
-const FILE_CACHE_VERSION = 2;
+const FILE_CACHE_VERSION = 3;
 const STORE_VERSION = 2;
 
 function minEstDeltaForWindow(win) {
@@ -120,31 +121,10 @@ function formatModelDisplayName(canonical, rawModel = '', rawLabel = '') {
   return '未知模型';
 }
 
-function readJsonSyncSafe(filePath) {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return null;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-async function writeJsonAtomic(filePath, data) {
-  if (!filePath) return;
-  const dir = path.dirname(filePath);
-  await fsp.mkdir(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(data), 'utf8');
-  await fsp.rename(tmp, filePath);
-}
-
 function writeJsonAtomicSync(filePath, data) {
   if (!filePath) return;
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
-    fs.renameSync(tmp, filePath);
+    writeJsonAtomicSyncRaw(filePath, data, { pretty: false });
   } catch {}
 }
 
@@ -474,8 +454,6 @@ export function projectAccountCycles({
     }
   }
 
-  const emittedCycleKeys = new Set();
-
   for (const [cycleKey, rawEvents] of eventsByKey.entries()) {
     const [poolKey, win] = cycleKey.split('::');
     const sortedEvents = [...rawEvents].sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
@@ -510,8 +488,12 @@ export function projectAccountCycles({
       match.events.push(e);
     }
 
-    // Separate real clusters (observed < 99.5%) from waiting-full / glitch-only clusters
-    clusters.sort((a, b) => a.resetTs - b.resetTs);
+    // Separate real clusters (observed < 99.5%) from waiting-full / glitch-only clusters.
+    // Order strictly by actual first observation time rather than server-promised resetTs so
+    // early/global resets or window-duration changes can never invert chronological order.
+    clusters.sort(
+      (a, b) => (Number(a.events[0]?.ts) || 0) - (Number(b.events[0]?.ts) || 0) || a.resetTs - b.resetTs
+    );
 
     const realClusters = [];
     let latestWaitingCluster = null;
@@ -529,8 +511,10 @@ export function projectAccountCycles({
       }
     }
 
-    // Build projected cycle for each real cluster chronologically
-    let prevRealResetTs = 0;
+    // Build projected cycle for each real cluster using observed physical time bounds
+    // (`prevEndBound` is always the previous cycle's actual end, never a future nominal resetTs).
+    const waitingFirstTs = latestWaitingCluster ? Number(latestWaitingCluster.events[0]?.ts) || 0 : 0;
+    let prevEndBound = 0;
     let latestActiveCandidate = null;
 
     for (let ci = 0; ci < realClusters.length; ci++) {
@@ -538,34 +522,39 @@ export function projectAccountCycles({
       const evs = c.events;
       const firstEvt = evs[0];
       const lastEvt = evs[evs.length - 1];
+      const firstTs = Number(firstEvt.ts) || 0;
+      const lastTs = Number(lastEvt.ts) || firstTs;
+      const nextClusterFirstTs =
+        ci < realClusters.length - 1 ? Number(realClusters[ci + 1].events[0]?.ts) || 0 : 0;
       const windowBornTs = c.resetTs - winDurMs;
       const effPlan = c.planName || String(acct.planName || '').trim();
 
-      // Check if this cycle was observed at 100% right at/before start
-      let hasFullWitness = firstEvt.frac >= FULL_START_THRESHOLD;
+      // 按物理观测时间判定满额起点与满额见证，不依赖可能提前重置或拉长的名义 resetTs/windowBornTs
+      const firstIsFull = firstEvt.frac >= FULL_START_THRESHOLD;
+      let witnessTs = 0;
+      let hasFullWitness = firstIsFull;
       if (!hasFullWitness) {
-        const witnessMinTs = Math.max(prevRealResetTs, windowBornTs - 35 * 60_000);
+        const witnessMinTs = Math.max(prevEndBound, Math.min(firstTs, windowBornTs) - 35 * 60_000);
         for (let k = sortedEvents.length - 1; k >= 0; k--) {
           const we = sortedEvents[k];
-          if (we.ts >= firstEvt.ts) continue;
+          if (we.ts >= firstTs) continue;
           if (we.ts < witnessMinTs) break;
-          if (
-            we.frac >= FULL_START_THRESHOLD &&
-            (we.resetTs === 0 || we.resetTs <= c.resetTs + RESET_MATCH_TOLERANCE_MS)
-          ) {
+          if (we.frac >= FULL_START_THRESHOLD) {
             hasFullWitness = true;
+            witnessTs = Number(we.ts) || 0;
             break;
           }
-          // If an intermediate non-full event of THIS same cluster appeared, stop
-          if (sameResetTs(we.resetTs, c.resetTs) && we.frac < FULL_START_THRESHOLD) break;
+          // 遇到任何中间非满额事件即停止，避免跨过中间消耗误认更早的 100%
+          break;
         }
       }
 
       const startFrac = hasFullWitness ? Math.max(firstEvt.frac, 1.0) : firstEvt.frac;
       const startedFromFull = startFrac >= FULL_START_THRESHOLD;
-      const startBound = startedFromFull
-        ? Math.max(prevRealResetTs, windowBornTs - 60_000)
-        : Math.max(prevRealResetTs, firstEvt.ts - FLUSH_GRACE_MS);
+      const observedStartTs = firstIsFull ? firstTs : witnessTs || firstTs;
+      // Invariant: startBound is always <= firstTs <= endBound and >= prevEndBound (when non-overlapping)
+      const startBound = Math.min(firstTs, Math.max(prevEndBound, observedStartTs - FLUSH_GRACE_MS));
+      const displayStartTs = Math.min(firstTs, Math.max(prevEndBound, observedStartTs));
 
       // Walk events to find minFrac and firstDepletedTs
       let minFrac = startFrac;
@@ -578,10 +567,16 @@ export function projectAccountCycles({
         }
       }
 
-      const endBound =
+      const supersededByWaiting = Boolean(latestWaitingCluster && waitingFirstTs > lastTs);
+      const nextBoundaryTs =
+        nextClusterFirstTs > 0 ? nextClusterFirstTs : supersededByWaiting ? waitingFirstTs : 0;
+      let endBound =
         firstDepletedTs > 0
           ? firstDepletedTs + FLUSH_GRACE_MS
-          : Math.min((Number(lastEvt.ts) || nowMs) + FLUSH_GRACE_MS, c.resetTs);
+          : Math.min((lastTs || nowMs) + FLUSH_GRACE_MS, c.resetTs);
+      if (nextBoundaryTs > 0 && endBound > nextBoundaryTs) {
+        endBound = Math.max(lastTs, nextBoundaryTs);
+      }
 
       // Sum local DB records strictly inside [startBound, endBound]
       const totals = sumRecordsInRange(poolRecs, startBound, endBound);
@@ -661,7 +656,9 @@ export function projectAccountCycles({
         recordBaseline(poolKey, win, effPlan, fullUsd);
       }
 
-      const isUnexpired = c.resetTs > nowMs - 60_000;
+      // 若官方提前重置并观测到更晚的 100% 等待簇，旧周期视为已被取代，及时归档并让位给新周期
+      const isSuperseded = ci < realClusters.length - 1 || supersededByWaiting;
+      const isUnexpired = !isSuperseded && c.resetTs > nowMs - 60_000;
       const cycleObj = {
         id,
         email: acct.email || normEmail,
@@ -670,10 +667,10 @@ export function projectAccountCycles({
         window: win,
         planName: effPlan,
         resetTs: c.resetTs,
-        firstSeenAt: startedFromFull ? Math.max(prevRealResetTs, windowBornTs) : Number(firstEvt.ts) || nowMs,
-        lastSeenAt: Number(lastEvt.ts) || nowMs,
-        startTs: startedFromFull ? Math.max(prevRealResetTs, windowBornTs) : Number(firstEvt.ts) || nowMs,
-        endTs: firstDepletedTs || Number(lastEvt.ts) || nowMs,
+        firstSeenAt: displayStartTs || nowMs,
+        lastSeenAt: lastTs || nowMs,
+        startTs: displayStartTs || nowMs,
+        endTs: firstDepletedTs || lastTs || nowMs,
         startFrac,
         lastFrac: Number(lastEvt.frac),
         minFrac,
@@ -711,10 +708,9 @@ export function projectAccountCycles({
         (isActual || (!isUnexpired && !incomplete && deltaFrac >= minEstDeltaForWindow(win) && totals.tokens > 0 && totals.usd > 0))
       ) {
         projectedHistory.push(cycleObj);
-        emittedCycleKeys.add(`${poolKey}::${win}::${Math.round(c.resetTs / 600_000)}`);
       }
 
-      prevRealResetTs = c.resetTs;
+      prevEndBound = Math.min(endBound, (firstDepletedTs || lastTs) + FLUSH_GRACE_MS);
     }
 
     if (latestActiveCandidate) {
@@ -858,14 +854,12 @@ export function createUsageStatsManager({
   // Persistent cache of per-DB minute-bucketed usage records: filename -> { sig, records, deletedAt? }
   const savedCache = readJsonSyncSafe(cachePath);
   const fileCache = new Map();
-  if (
-    savedCache &&
-    savedCache.version === FILE_CACHE_VERSION &&
-    savedCache.files &&
-    typeof savedCache.files === 'object'
-  ) {
+  if (savedCache && savedCache.files && typeof savedCache.files === 'object') {
+    const sameVersion = savedCache.version === FILE_CACHE_VERSION;
     for (const [name, entry] of Object.entries(savedCache.files)) {
-      if (entry && typeof entry.sig === 'string' && Array.isArray(entry.records)) {
+      if (!entry || typeof entry.sig !== 'string' || !Array.isArray(entry.records)) continue;
+      // 缓存升版时仅保留已从磁盘删除的会话墓碑，在盘会话交由后台刷新补齐 execId
+      if (sameVersion || Number(entry.deletedAt) > 0) {
         fileCache.set(name, entry);
       }
     }
@@ -900,10 +894,103 @@ export function createUsageStatsManager({
     };
   }
 
-  let historySaveTimer = null;
-  let historyDirty = false;
-  let cacheDirty = false;
   let activeScanPromise = null;
+
+  function buildFileCachePayload() {
+    const filesObj = {};
+    for (const [k, v] of fileCache.entries()) filesObj[k] = v;
+    return { version: FILE_CACHE_VERSION, updatedAt: Date.now(), files: filesObj };
+  }
+
+  // 串行 + 代数保护的防抖落盘器：避免并发异步 rename 乱序覆盖，同时保证退出 flushSync 立即作废在途旧写入并落盘未提交状态
+  function createJsonSaver(filePath, getData, { debounceMs = 1500, label = 'store' } = {}) {
+    let dirty = false;
+    let hasUncommitted = false;
+    let timer = null;
+    let inFlight = null;
+    let gen = 0;
+
+    const drainAsync = () => {
+      if (inFlight) return inFlight;
+      if (!filePath || !dirty) return Promise.resolve();
+      inFlight = (async () => {
+        while (dirty) {
+          dirty = false;
+          const writeGen = ++gen;
+          try {
+            const committed = await writeJsonAtomic(filePath, getData(), {
+              shouldCommit: () => writeGen === gen,
+            });
+            if (committed && writeGen === gen && !dirty) {
+              hasUncommitted = false;
+            }
+          } catch (err) {
+            log(`[usage-stats] ${label} write failed: ${err?.message || err}`);
+          }
+        }
+      })().finally(() => {
+        inFlight = null;
+        if (dirty && !timer) {
+          schedule();
+        }
+      });
+      return inFlight;
+    };
+
+    const schedule = () => {
+      dirty = true;
+      hasUncommitted = true;
+      gen += 1;
+      if (!filePath || timer || inFlight) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!dirty) return;
+        void drainAsync();
+      }, debounceMs);
+      timer.unref?.();
+    };
+
+    const flushNowAsync = async () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (inFlight) {
+        await inFlight;
+      }
+      if (dirty) {
+        await drainAsync();
+      }
+    };
+
+    const flushSync = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      gen += 1;
+      if (!dirty && !hasUncommitted) return;
+      dirty = false;
+      hasUncommitted = false;
+      writeJsonAtomicSync(filePath, getData());
+    };
+
+    return {
+      schedule,
+      flushNowAsync,
+      flushSync,
+      isDirty: () => dirty || hasUncommitted,
+    };
+  }
+
+  const historySaver = createJsonSaver(historyPath, () => historyStore, {
+    debounceMs: 1500,
+    label: 'history',
+  });
+  const cacheSaver = createJsonSaver(cachePath, buildFileCachePayload, {
+    debounceMs: 10_000,
+    label: 'cache',
+  });
 
   // Monotonic sequence counters for zero-cost memoization of pure projections
   let ledgerSeq = 1;
@@ -964,12 +1051,59 @@ export function createUsageStatsManager({
 
   function getFlatRecords() {
     if (flatRecordsCacheSeq === cacheSeq) return flatRecordsCache;
+    // 跨库按 executionId 去重：分支会话会拷贝母会话全部历史 gen_metadata，同一 execId 仅保留调用最完整的单一来源
+    const execStatsByFile = new Map(); // execId -> Map<fileName, { calls, tokens }>
+    for (const [fileName, entry] of fileCache.entries()) {
+      const recs = entry?.records || [];
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i];
+        const execId = typeof r?.execId === 'string' ? r.execId : '';
+        if (!execId || !(Number(r.tsMs) > 0)) continue;
+        let fm = execStatsByFile.get(execId);
+        if (!fm) {
+          fm = new Map();
+          execStatsByFile.set(execId, fm);
+        }
+        let st = fm.get(fileName);
+        if (!st) {
+          st = { calls: 0, tokens: 0 };
+          fm.set(fileName, st);
+        }
+        st.calls += Number(r.calls) || 0;
+        st.tokens += (Number(r.uncachedIn) || 0) + (Number(r.cachedIn) || 0) + (Number(r.out) || 0);
+      }
+    }
+    const execOwnerFile = new Map();
+    for (const [execId, fm] of execStatsByFile.entries()) {
+      if (fm.size <= 1) continue;
+      let bestFile = '';
+      let bestCalls = -1;
+      let bestTokens = -1;
+      for (const [fn, st] of fm.entries()) {
+        if (
+          st.calls > bestCalls ||
+          (st.calls === bestCalls && st.tokens > bestTokens) ||
+          (st.calls === bestCalls && st.tokens === bestTokens && (!bestFile || fn < bestFile))
+        ) {
+          bestFile = fn;
+          bestCalls = st.calls;
+          bestTokens = st.tokens;
+        }
+      }
+      execOwnerFile.set(execId, bestFile);
+    }
+
     const out = [];
     for (const [fileName, entry] of fileCache.entries()) {
       const recs = entry?.records || [];
       for (let i = 0; i < recs.length; i++) {
         const r = recs[i];
         if (!r || !(Number(r.tsMs) > 0)) continue;
+        const execId = typeof r.execId === 'string' ? r.execId : '';
+        if (execId) {
+          const owner = execOwnerFile.get(execId);
+          if (owner && owner !== fileName) continue;
+        }
         out.push({ ...r, fileName });
       }
     }
@@ -979,32 +1113,13 @@ export function createUsageStatsManager({
   }
 
   function scheduleHistorySave() {
-    historyDirty = true;
     historyStore.updatedAt = Date.now();
-    if (historySaveTimer) return;
-    historySaveTimer = setTimeout(() => {
-      historySaveTimer = null;
-      if (!historyDirty) return;
-      historyDirty = false;
-      void writeJsonAtomic(historyPath, historyStore).catch(() => {});
-    }, 1500);
+    historySaver.schedule();
   }
 
   function flushSync() {
-    if (historySaveTimer) {
-      clearTimeout(historySaveTimer);
-      historySaveTimer = null;
-    }
-    if (historyDirty) {
-      historyDirty = false;
-      writeJsonAtomicSync(historyPath, historyStore);
-    }
-    if (cacheDirty) {
-      cacheDirty = false;
-      const filesObj = {};
-      for (const [k, v] of fileCache.entries()) filesObj[k] = v;
-      writeJsonAtomicSync(cachePath, { version: FILE_CACHE_VERSION, updatedAt: Date.now(), files: filesObj });
-    }
+    historySaver.flushSync();
+    cacheSaver.flushSync();
   }
 
   function ensureAccountBucket(email, planName = '') {
@@ -1091,8 +1206,8 @@ export function createUsageStatsManager({
     const parsed = parseConversationUsageRecords(fullPath);
     if (!parsed.ok) return false;
     fileCache.set(filename, { sig, records: parsed.records });
-    cacheDirty = true;
     cacheSeq += 1;
+    cacheSaver.schedule();
     return true;
   }
 
@@ -1214,10 +1329,15 @@ export function createUsageStatsManager({
           }
         }
 
+        const bothIdleFull =
+          Boolean(lastEvt) &&
+          clampedFrac >= FULL_START_THRESHOLD &&
+          Number(lastEvt.frac) >= FULL_START_THRESHOLD;
         const resetChanged =
           !lastEvt ||
-          (lastEvt.resetTs === 0) !== (resetTs === 0) ||
-          (resetTs > 0 && lastEvt.resetTs > 0 && !sameResetTs(lastEvt.resetTs, resetTs));
+          (!bothIdleFull &&
+            ((lastEvt.resetTs === 0) !== (resetTs === 0) ||
+              (resetTs > 0 && lastEvt.resetTs > 0 && !sameResetTs(lastEvt.resetTs, resetTs))));
         const fracChanged = !lastEvt || Math.abs(clampedFrac - Number(lastEvt.frac)) >= 0.001;
         const planChanged = !lastEvt || String(lastEvt.planName || '') !== effPlan;
         const heartbeatDue = !lastEvt || nowMs - (Number(lastEvt.ts) || 0) >= EVENT_HEARTBEAT_MS;
@@ -1728,16 +1848,12 @@ export function createUsageStatsManager({
         }
       }
 
-      if (dirty || cacheDirty) {
-        cacheDirty = false;
+      if (dirty) {
         cacheSeq += 1;
-        const filesObj = {};
-        for (const [k, v] of fileCache.entries()) filesObj[k] = v;
-        await writeJsonAtomic(cachePath, { version: FILE_CACHE_VERSION, updatedAt: Date.now(), files: filesObj }).catch(
-          (err) => {
-            log(`[usage-stats] cache write failed: ${err?.message || err}`);
-          }
-        );
+        cacheSaver.schedule();
+      }
+      if (dirty || cacheSaver.isDirty()) {
+        await cacheSaver.flushNowAsync();
       }
       return { scanned, totalFiles: dbFiles.length };
     })().finally(() => {
@@ -1785,19 +1901,18 @@ export function createUsageStatsManager({
     const activeConvs = new Set();
     const activeTurns = new Set();
 
-    for (const [fileName, entry] of fileCache.entries()) {
-      const recs = entry?.records || [];
-      for (let i = 0; i < recs.length; i++) {
-        const rec = recs[i];
-        const ts = Number(rec.tsMs) || 0;
-        if (ts <= 0) continue;
-        if (startMs > 0 && ts < startMs) continue;
-        if (endMs > 0 && ts > endMs) continue;
-        if (ts < earliestTs) earliestTs = ts;
-        matched.push({ fileName, rec });
-        activeConvs.add(fileName);
-        if (rec.turnIdx >= 0) activeTurns.add(`${fileName}#${rec.turnIdx}`);
-      }
+    const flatRecords = getFlatRecords();
+    for (let i = 0; i < flatRecords.length; i++) {
+      const rec = flatRecords[i];
+      const fileName = rec.fileName;
+      const ts = Number(rec.tsMs) || 0;
+      if (ts <= 0) continue;
+      if (startMs > 0 && ts < startMs) continue;
+      if (endMs > 0 && ts > endMs) continue;
+      if (ts < earliestTs) earliestTs = ts;
+      matched.push({ fileName, rec });
+      activeConvs.add(fileName);
+      if (rec.turnIdx >= 0) activeTurns.add(`${fileName}#${rec.turnIdx}`);
     }
 
     const effectiveStart =

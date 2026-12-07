@@ -1008,7 +1008,7 @@ export function createThinkingTranslator({
 
   async function translateViaAiBrief(briefInput, ai) {
     const userContent = ai.briefUserPrompt.includes('${{queryText}}')
-      ? ai.briefUserPrompt.replaceAll('${{queryText}}', briefInput)
+      ? ai.briefUserPrompt.replaceAll('${{queryText}}', () => briefInput)
       : `${briefInput}\n\n${ai.briefUserPrompt}`;
     return requestAiChatCompletion({
       ai,

@@ -246,10 +246,12 @@ export function parseGenMetadataRow(row) {
   }
   const model = readUtf8(chat.get(19)).trim();
   const modelLabel = readUtf8(chat.get(21)).trim();
+  const executionId = readUtf8(top.get(4)).trim();
 
   return {
     idx: row.idx,
     stepIds,
+    executionId,
     model,
     modelLabel,
     inTok,
@@ -812,14 +814,16 @@ export function parseConversationUsageRecords(dbPath) {
       const timeBucket = tsMs > 0 ? Math.floor(tsMs / 15_000) : 0;
       const model = parsed.model || '';
       const modelLabel = parsed.modelLabel || '';
+      const execId = parsed.executionId || '';
       const tier = resolveContextTier(model, callInput, modelLabel);
-      const key = `${turnIdx}|${timeBucket}|${model}|${modelLabel}|${tier}`;
+      const key = `${turnIdx}|${execId}|${timeBucket}|${model}|${modelLabel}|${tier}`;
 
       let rec = grouped.get(key);
       if (!rec) {
         rec = {
           tsMs,
           turnIdx,
+          ...(execId ? { execId } : {}),
           model,
           modelLabel,
           tier,

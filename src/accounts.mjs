@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { atomicWriteFileSync } from './json-store.mjs';
+
 import {
   encodePowerShellCommand,
   escapePowerShellSingleQuoted,
@@ -152,13 +154,7 @@ export function getAccountSwitchSupport(platform = process.platform) {
 }
 
 function atomicWriteFile(filePath, content, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tmpPath, mode);
-  }
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteFileSync(filePath, content, { mode });
 }
 
 export function normalizeAccountId(email, fallbackSeed = '') {

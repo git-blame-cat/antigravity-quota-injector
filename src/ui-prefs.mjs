@@ -1,5 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { readJsonSyncSafe, writeJsonAtomicSync } from './json-store.mjs';
 
 const STORE_VERSION = 1;
 export const MIN_CONV_WIDTH = 560;
@@ -150,13 +149,7 @@ export function sanitizeCompatStatePref(raw) {
 }
 
 function atomicWriteJson(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tmpPath, 0o600);
-  }
-  fs.renameSync(tmpPath, filePath);
+  writeJsonAtomicSync(filePath, data);
 }
 
 function emptyStore() {
@@ -224,29 +217,24 @@ function buildStoreObject({
  * 读取守护进程本地持久化的 UI 偏好，文件缺失或损坏时回退为空状态。
  */
 export function readUiPrefsStore(filePath) {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return emptyStore();
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return emptyStore();
-    }
-    const conv = sanitizeConvWidthPref({
-      mode: parsed.convWidthMode,
-      width: parsed.convMaxWidth,
-    });
-    return buildStoreObject({
-      conv,
-      thinkingSource: parsed.thinkingTranslateSource,
-      showCollapsedGroupCount: parsed.showCollapsedGroupCount !== false,
-      showClaudeQuota: parsed.showClaudeQuota === true,
-      fileOpenDefault: parsed.fileOpenDefault,
-      quotaColorTheme: parsed.quotaColorTheme,
-      detachedWindowBounds: parsed.detachedWindowBounds,
-      compatState: parsed.compatState,
-    });
-  } catch {
+  const parsed = readJsonSyncSafe(filePath);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return emptyStore();
   }
+  const conv = sanitizeConvWidthPref({
+    mode: parsed.convWidthMode,
+    width: parsed.convMaxWidth,
+  });
+  return buildStoreObject({
+    conv,
+    thinkingSource: parsed.thinkingTranslateSource,
+    showCollapsedGroupCount: parsed.showCollapsedGroupCount !== false,
+    showClaudeQuota: parsed.showClaudeQuota === true,
+    fileOpenDefault: parsed.fileOpenDefault,
+    quotaColorTheme: parsed.quotaColorTheme,
+    detachedWindowBounds: parsed.detachedWindowBounds,
+    compatState: parsed.compatState,
+  });
 }
 
 /**

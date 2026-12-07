@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
+import { readJsonSyncSafe, writeJsonAtomicSync } from './json-store.mjs';
 
 const IN_FLIGHT_LEASE_MS = 60_000;
 const ERROR_BACKOFF_MS = 15 * 60_000;
@@ -14,16 +14,6 @@ function normalizeAccountKey(email) {
 
 function normalizePoolKey(poolKey) {
   return String(poolKey || '').trim().toLowerCase();
-}
-
-function atomicWriteJson(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tmpPath, 0o600);
-  }
-  fs.renameSync(tmpPath, filePath);
 }
 
 function emptyStore() {
@@ -71,32 +61,27 @@ function sanitizeHiddenCascadeIds(rawIds, legacyPendingDeletes) {
 }
 
 export function readKeepAliveStore(filePath) {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return emptyStore();
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return emptyStore();
-    }
-    const rawAccounts = parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {};
-    const accounts = {};
-    for (const [acctKey, acctVal] of Object.entries(rawAccounts)) {
-      const cleanAcct = normalizeAccountKey(acctKey);
-      const rawPools = acctVal?.pools && typeof acctVal.pools === 'object' ? acctVal.pools : {};
-      const pools = {};
-      for (const [pKey, pVal] of Object.entries(rawPools)) {
-        const cleanPool = normalizePoolKey(pKey);
-        if (!cleanPool) continue;
-        pools[cleanPool] = sanitizePoolEntry(pVal);
-      }
-      accounts[cleanAcct] = {
-        pools,
-        hiddenCascadeIds: sanitizeHiddenCascadeIds(acctVal?.hiddenCascadeIds, acctVal?.pendingDeletes),
-      };
-    }
-    return { version: 1, accounts };
-  } catch {
+  const parsed = readJsonSyncSafe(filePath);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return emptyStore();
   }
+  const rawAccounts = parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {};
+  const accounts = {};
+  for (const [acctKey, acctVal] of Object.entries(rawAccounts)) {
+    const cleanAcct = normalizeAccountKey(acctKey);
+    const rawPools = acctVal?.pools && typeof acctVal.pools === 'object' ? acctVal.pools : {};
+    const pools = {};
+    for (const [pKey, pVal] of Object.entries(rawPools)) {
+      const cleanPool = normalizePoolKey(pKey);
+      if (!cleanPool) continue;
+      pools[cleanPool] = sanitizePoolEntry(pVal);
+    }
+    accounts[cleanAcct] = {
+      pools,
+      hiddenCascadeIds: sanitizeHiddenCascadeIds(acctVal?.hiddenCascadeIds, acctVal?.pendingDeletes),
+    };
+  }
+  return { version: 1, accounts };
 }
 
 export function createKeepAliveManager({
@@ -112,7 +97,7 @@ export function createKeepAliveManager({
 
   const save = () => {
     if (!filePath) return;
-    atomicWriteJson(filePath, store);
+    writeJsonAtomicSync(filePath, store);
   };
 
   const pruneInFlight = (nowMs) => {

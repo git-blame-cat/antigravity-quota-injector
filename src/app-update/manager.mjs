@@ -72,7 +72,7 @@ export function createUpdateManager({
   let etag = null;
   let activeAsset = null;
   let checkPromise = null;
-  let downloadPromise = null;
+  let activeDownload = null;
   let installPromise = null;
   let openPromise = null;
   let lastCheckOk = false;
@@ -109,15 +109,34 @@ export function createUpdateManager({
 
   const getSnapshot = () => ({ ...state });
 
+  const getAssetKey = (asset) => (asset ? `${asset.version}:${asset.assetId}` : '');
+
+  const cancelActiveDownload = () => {
+    if (!activeDownload) return;
+    const prev = activeDownload;
+    activeDownload = null;
+    try {
+      prev.controller.abort(new Error('下载已取消'));
+    } catch {}
+  };
+
   const startBackgroundDownload = async (asset) => {
-    if (!asset || !canAutoUpdate) return null;
-    if (downloadPromise) return downloadPromise;
+    if (!asset || !canAutoUpdate || stopped) return null;
+    const key = getAssetKey(asset);
+    if (activeDownload?.key === key) return activeDownload.promise;
+    if (activeDownload) {
+      cancelActiveDownload();
+    }
 
     const destPath = path.join(updatesDir, asset.name);
+    const controller = new AbortController();
+    const entry = { key, asset, controller, promise: null };
+    activeDownload = entry;
 
-    downloadPromise = (async () => {
+    entry.promise = (async () => {
       try {
         const already = await verifyExistingDownload(asset, destPath);
+        if (stopped || activeDownload !== entry) return null;
         if (already) {
           publish({
             status: 'ready',
@@ -136,12 +155,14 @@ export function createUpdateManager({
           error: '',
         });
         await downloadImpl(asset, destPath, {
+          signal: controller.signal,
           onProgress: (received, total) => {
-            if (state.status === 'downloading') {
+            if (!stopped && activeDownload === entry && state.status === 'downloading') {
               publish({ received, total });
             }
           },
         });
+        if (stopped || activeDownload !== entry) return null;
         publish({
           status: 'ready',
           received: asset.size,
@@ -151,6 +172,9 @@ export function createUpdateManager({
         });
         return destPath;
       } catch (err) {
+        if (stopped || activeDownload !== entry || controller.signal.aborted) {
+          return null;
+        }
         publish({
           status: 'error',
           available: Boolean(activeAsset),
@@ -158,11 +182,13 @@ export function createUpdateManager({
         });
         return null;
       } finally {
-        downloadPromise = null;
+        if (activeDownload === entry) {
+          activeDownload = null;
+        }
       }
     })();
 
-    return downloadPromise;
+    return entry.promise;
   };
 
   const checkNow = async ({ manual = false } = {}) => {
@@ -181,8 +207,13 @@ export function createUpdateManager({
         if (res.unchanged) {
           lastCheckOk = true;
           if (activeAsset) {
+            const downloadingCurrent = activeDownload?.key === getAssetKey(activeAsset);
             publish({
-              status: state.downloadedPath ? 'ready' : 'available',
+              status: state.downloadedPath
+                ? 'ready'
+                : downloadingCurrent
+                  ? 'downloading'
+                  : 'available',
               available: true,
               checkError: '',
               error: '',
@@ -206,6 +237,7 @@ export function createUpdateManager({
 
         lastCheckOk = true;
         if (!candidate) {
+          cancelActiveDownload();
           activeAsset = null;
           publish({
             status: 'up-to-date',
@@ -227,23 +259,35 @@ export function createUpdateManager({
           !activeAsset ||
           activeAsset.version !== candidate.version ||
           activeAsset.assetId !== candidate.assetId;
+        if (isNewAsset) {
+          cancelActiveDownload();
+        }
         activeAsset = candidate;
+        const downloadingCurrent = !isNewAsset && activeDownload?.key === getAssetKey(candidate);
 
         publish({
-          status: !isNewAsset && state.downloadedPath ? 'ready' : 'available',
+          status: !isNewAsset && state.downloadedPath
+            ? 'ready'
+            : downloadingCurrent
+              ? 'downloading'
+              : 'available',
           available: true,
           latestVersion: candidate.version,
           releaseNotes: candidate.releaseNotes || '',
           releaseUrl: candidate.releasePageUrl || RELEASES_PAGE_URL,
           total: candidate.size,
-          received: !isNewAsset && state.downloadedPath ? candidate.size : 0,
+          received: !isNewAsset && state.downloadedPath
+            ? candidate.size
+            : downloadingCurrent
+              ? state.received
+              : 0,
           downloadedPath: !isNewAsset ? state.downloadedPath : '',
           checkError: '',
           error: '',
           checkedAt: new Date().toISOString(),
         });
 
-        if (canAutoUpdate && (isNewAsset || !state.downloadedPath)) {
+        if (canAutoUpdate && (isNewAsset || (!state.downloadedPath && !downloadingCurrent))) {
           void startBackgroundDownload(candidate);
         }
         return getSnapshot();
@@ -251,8 +295,13 @@ export function createUpdateManager({
         lastCheckOk = false;
         const msg = String(err?.message || '检查更新失败');
         if (activeAsset) {
+          const downloadingCurrent = activeDownload?.key === getAssetKey(activeAsset);
           publish({
-            status: state.downloadedPath ? 'ready' : 'available',
+            status: state.downloadedPath
+              ? 'ready'
+              : downloadingCurrent
+                ? 'downloading'
+                : 'available',
             available: true,
             checkError: msg,
             ...(manual ? { error: msg } : {}),
@@ -387,6 +436,7 @@ export function createUpdateManager({
 
   const stop = () => {
     stopped = true;
+    cancelActiveDownload();
     if (initialTimer) {
       clearTimeout(initialTimer);
       initialTimer = null;

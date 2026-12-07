@@ -1,6 +1,6 @@
 {
   "name": "antigravity-quota-injector",
-  "version": "0.1.221",
+  "version": "0.1.234",
   "private": true,
   "type": "module",
   "description": "Lightweight CDP injector displaying per-turn token metrics, context usage and quota indicator in Antigravity.",
