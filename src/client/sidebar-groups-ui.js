@@ -2646,7 +2646,20 @@ export function ensureSidebarGroupsPanel() {
         return { key: 'projects', allowY: true, insetRight: 4 };
       }
       if (el.classList?.contains('aq-grp-body')) {
-        return { key: 'body', allowY: true, clipSelector: '#aq-conv-groups', insetRight: 0 };
+        return { key: 'body', allowY: true, contain: true, clipSelector: '#aq-conv-groups', insetRight: 0 };
+      }
+      if (el.classList?.contains('aq-grp-top-wrap')) {
+        const bodyEl = el.querySelector('.aq-grp-body');
+        if (bodyEl && bodyEl.scrollHeight > bodyEl.clientHeight + 1) {
+          return {
+            key: 'body',
+            targetEl: bodyEl,
+            allowY: true,
+            contain: true,
+            clipSelector: '#aq-conv-groups',
+            insetRight: 0,
+          };
+        }
       }
       if (el.classList?.contains('aq-smart-list') && el.closest?.('#aq-conv-groups')) {
         return { key: 'smart', allowY: true, clipSelector: '#aq-conv-groups', insetRight: 0 };

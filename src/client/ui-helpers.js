@@ -236,10 +236,17 @@ function createSlimScrollController(eventRoot, { getThumbHost, resolveMeta, igno
     if (!remY && !remX) return;
 
     const chain = [];
+    const seenEls = new Set();
     let cur = t?.nodeType === 1 ? t : t?.parentElement;
     while (cur && cur !== eventRoot.parentElement) {
       const meta = resolveMeta(cur);
-      if (meta) chain.push({ el: cur, meta });
+      if (meta) {
+        const targetEl = meta.targetEl || cur;
+        if (targetEl && !seenEls.has(targetEl)) {
+          seenEls.add(targetEl);
+          chain.push({ el: targetEl, meta });
+        }
+      }
       cur = cur.parentElement;
     }
     if (chain.length === 0) return;
@@ -270,7 +277,7 @@ function createSlimScrollController(eventRoot, { getThumbHost, resolveMeta, igno
         if (!r.active) continue;
         anyHandled = true;
         remY -= r.consumed;
-        if (Math.abs(remY) < 0.5) break;
+        if (meta.contain || Math.abs(remY) < 0.5) break;
       }
     }
 
@@ -281,7 +288,7 @@ function createSlimScrollController(eventRoot, { getThumbHost, resolveMeta, igno
         if (!r.active) continue;
         anyHandled = true;
         remX -= r.consumed;
-        if (Math.abs(remX) < 0.5) break;
+        if (meta.contain || Math.abs(remX) < 0.5) break;
       }
     }
 
