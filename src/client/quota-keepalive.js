@@ -47,6 +47,7 @@ import {
   ensureTooltipEl,
   extractCascadeId,
   isClaudeQuotaVisible,
+  isWorkbenchUiReady,
   positionTooltipAbove,
   sendBatchKeepAliveAction,
   sendUpdateAction,
@@ -486,6 +487,10 @@ export function showQuotaTooltip(chipEl) {
           const switchBtn = isCur
             ? '<span class="aq-q-active-tag">当前</span>'
             : `<button type="button" class="aq-q-btn${confirming ? ' aq-q-btn-warn' : ''}" data-aq-acct-switch="${escapeHtml(acct.id)}" title="${confirming ? '再次点击确认重启并切换账号' : '切换至此账号'}" ${state.accountsBusy ? 'disabled' : ''}>${confirming ? '确认重启' : '切换'}</button>`;
+          const authWarn = acct.authWarning?.reason ? acct.authWarning : null;
+          const authWarnHtml = authWarn
+            ? `<span class="aq-q-acct-auth-pill" title="${escapeHtml(`最近登录校验未通过：${authWarn.reason}（一键唤醒将自动跳过，仍可手动切换重试）`)}">需验证</span>`
+            : '';
           const unstartedTitle = '刷新倒计时未开始（需使用一次才会开始计时）';
           const dotTone = gemStatus.dotTone || (gemStatus.state === 'depleted' ? 'crit' : gemStatus.state === 'available' ? 'ok' : 'unknown');
           const badges = Array.isArray(gemStatus.bucketBadges) ? gemStatus.bucketBadges : [];
@@ -503,10 +508,10 @@ export function showQuotaTooltip(chipEl) {
             const unstartedHtml = gemStatus.unstarted
               ? `<span class="aq-q-acct-unstarted-pill" data-aq-acct-unstarted="1" title="${unstartedTitle}" aria-label="${unstartedTitle}">待激活</span>`
               : '';
-            subInnerHtml = `<span class="aq-q-acct-sub-text">${pctHtml}${timeHtml}</span>${unstartedHtml}`;
+            subInnerHtml = `<span class="aq-q-acct-sub-text">${pctHtml}${timeHtml}</span>${unstartedHtml}${authWarnHtml}`;
           } else {
             const subText = gemStatus.countdownText || gemStatus.label;
-            subInnerHtml = `<span class="aq-q-acct-sub-text">${escapeHtml(subText)}</span>`;
+            subInnerHtml = `<span class="aq-q-acct-sub-text">${escapeHtml(subText)}</span>${authWarnHtml}`;
           }
           return `
             <div class="aq-q-acct-row${isCur ? ' is-current' : ''}${canDragAcct ? ' is-draggable' : ''}" data-aq-acct-id="${escapeHtml(acct.id)}">
@@ -1243,7 +1248,13 @@ function maybeShowBatchCompletionToast(b) {
       ? '<svg class="aq-bw-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M5.2 8.2l1.9 1.9 3.7-3.9"/></svg>'
       : '<span class="aq-bw-pulse is-failed" aria-hidden="true"></span>';
   const summarySeg = b.summaryText ? `（${b.summaryText}）` : '';
-  const originSeg = b.originEmail ? `，已切回 ${b.originEmail}` : b.statusText ? ` · ${b.statusText}` : '';
+  const originSeg = b.fallbackEmail
+    ? `，起始号校验失败已自动切至 ${b.fallbackEmail}`
+    : b.originEmail
+      ? `，已切回 ${b.originEmail}`
+      : b.statusText
+        ? ` · ${b.statusText}`
+        : '';
   const msg =
     b.phase === 'done'
       ? `${b.allSucceeded !== false ? '一键唤醒全部完成' : '一键唤醒已完成'}${summarySeg}${originSeg}`
@@ -1421,7 +1432,8 @@ export async function maybeExecuteBatchWakeStep() {
       !latestTargetEmail ||
       liveEmail !== latestTargetEmail ||
       !state.accountsMetaLoaded ||
-      !state.keepAliveLoaded
+      !state.keepAliveLoaded ||
+      !isWorkbenchUiReady()
     ) {
       scheduleBatchReadyRetry();
       return;
@@ -1548,9 +1560,10 @@ export async function maybeExecuteBatchWakeStep() {
     }
     if (wokenCount > 0) {
       await fetchQuota({ force: true, immediate: true, includeUserStatus: true });
-    }
-    if (wokenCount > 0) {
       await sleepRandomMs(4000, 10000);
+    } else {
+      // 罕见未命中缓存预跳过的实时跳过场景，短暂错峰后再切下一账号
+      await sleepRandomMs(2000, 3500);
     }
     if (
       state.disposed ||
@@ -2608,7 +2621,7 @@ export async function fetchQuota(arg = false) {
           sendKeepAliveAction({ type: 'get' });
         }
         const saveSig = `${email.toLowerCase()}|${planName}`;
-        if (state.accountsMetaLoaded && state.accountsSupported && state.autoSavedSignature !== saveSig) {
+        if (state.accountsMetaLoaded && state.accountsSupported && isWorkbenchUiReady() && state.autoSavedSignature !== saveSig) {
           state.autoSavedSignature = saveSig;
           sendAccountAction({ type: 'save', silent: true });
         } else {

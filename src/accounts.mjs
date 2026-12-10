@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -442,6 +443,56 @@ export function updateAccountQuotaSnapshot({ accountsFile, email, quota }) {
   return { updated: true, changed, snapshot };
 }
 
+function sanitizeAuthWarning(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const reason = String(raw.reason || '').trim();
+  const atMs = Date.parse(String(raw.at || ''));
+  if (!reason || !Number.isFinite(atMs)) return null;
+  return { reason, at: new Date(atMs).toISOString() };
+}
+
+export const ACCOUNT_AUTH_COOLDOWN_MS = 6 * 3600_000;
+
+export function isAccountAuthCooldownActive(
+  account,
+  nowMs = Date.now(),
+  cooldownMs = ACCOUNT_AUTH_COOLDOWN_MS
+) {
+  const warn = sanitizeAuthWarning(account?.authWarning);
+  if (!warn) return false;
+  const atMs = Date.parse(warn.at);
+  return Number.isFinite(atMs) && nowMs - atMs >= 0 && nowMs - atMs < cooldownMs;
+}
+
+/**
+ * Persist or clear the authentication/risk warning state on a saved account entry.
+ */
+export function markAccountAuthStatus({ accountsFile, accountId, ok, reason = '' } = {}) {
+  const target = String(accountId || '').trim().toLowerCase();
+  if (!target || !accountsFile) return { updated: false };
+  const store = readAccountsStore(accountsFile);
+  const idx = store.accounts.findIndex(
+    (a) => a.id?.toLowerCase() === target || String(a.email || '').toLowerCase() === target
+  );
+  if (idx < 0) return { updated: false };
+
+  const prev = store.accounts[idx];
+  if (ok) {
+    if (!prev.authWarning) return { updated: false };
+    const nextEntry = { ...prev };
+    delete nextEntry.authWarning;
+    store.accounts[idx] = nextEntry;
+    writeAccountsStore(accountsFile, store);
+    return { updated: true, authWarning: null };
+  }
+
+  const cleanReason = String(reason || '登录校验未通过').trim().slice(0, 160);
+  const authWarning = { reason: cleanReason, at: new Date().toISOString() };
+  store.accounts[idx] = { ...prev, authWarning };
+  writeAccountsStore(accountsFile, store);
+  return { updated: true, authWarning };
+}
+
 /**
  * Return UI-safe account summaries without exposing credentials or raw tokens.
  */
@@ -450,6 +501,7 @@ export function listAccounts(accountsFile, activeEmail = '') {
   const normActive = String(activeEmail || '').trim().toLowerCase();
   return store.accounts.map((item) => {
     const email = String(item?.email || '').trim();
+    const authWarning = sanitizeAuthWarning(item?.authWarning);
     return {
       id: String(item?.id || normalizeAccountId(email)),
       email,
@@ -458,6 +510,7 @@ export function listAccounts(accountsFile, activeEmail = '') {
       savedAt: String(item?.savedAt || ''),
       active: Boolean(normActive && email.toLowerCase() === normActive),
       quotaSnapshot: sanitizeQuotaSnapshot(item?.quotaSnapshot),
+      ...(authWarning ? { authWarning } : {}),
     };
   });
 }
@@ -651,7 +704,9 @@ export function snapshotCurrentAccount({
   };
 
   if (idx >= 0) {
-    store.accounts[idx] = { ...prev, ...entry };
+    const nextEntry = { ...prev, ...entry };
+    delete nextEntry.authWarning;
+    store.accounts[idx] = nextEntry;
   } else {
     store.accounts.push(entry);
   }
@@ -669,6 +724,115 @@ export function deleteAccount(accountsFile, accountId) {
   if (next.length === store.accounts.length) return false;
   writeAccountsStore(accountsFile, { ...store, accounts: next });
   return true;
+}
+
+export function hasPaidSubscription(account) {
+  const plan = String(account?.planName || '').trim();
+  if (!plan) return false;
+  return !/^(?:free|standard|none)$/i.test(plan);
+}
+
+/**
+ * Select the healthiest fallback account with usable local credentials, excluding failed accounts.
+ */
+export function selectFallbackAccount({
+  accountsFile,
+  excludeIds = [],
+  preferredIds = [],
+} = {}) {
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [...(excludeIds || [])])
+      .map((v) => String(v || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const preferredRank = new Map();
+  const prefList = Array.isArray(preferredIds) ? preferredIds : [...(preferredIds || [])];
+  for (let i = 0; i < prefList.length; i += 1) {
+    const k = String(prefList[i] || '').trim().toLowerCase();
+    if (k && !preferredRank.has(k)) {
+      preferredRank.set(k, i);
+    }
+  }
+
+  const store = readAccountsStore(accountsFile);
+  const nowMs = Date.now();
+  const candidates = [];
+  for (let i = 0; i < store.accounts.length; i += 1) {
+    const a = store.accounts[i];
+    const idKey = String(a?.id || '').trim().toLowerCase();
+    const emailKey = String(a?.email || '').trim().toLowerCase();
+    if (!emailKey) continue;
+    if ((idKey && excludeSet.has(idKey)) || excludeSet.has(emailKey)) continue;
+    if (isAccountAuthCooldownActive(a, nowMs)) continue;
+    if (!a?.keychainSecret || !parseKeychainSecretMetadata(a.keychainSecret).usable) continue;
+
+    const paid = hasPaidSubscription(a);
+    let prefIdx = -1;
+    if (emailKey && preferredRank.has(emailKey)) prefIdx = preferredRank.get(emailKey);
+    else if (idKey && preferredRank.has(idKey)) prefIdx = preferredRank.get(idKey);
+    const inPref = prefIdx >= 0;
+
+    // 优先级：已验证健康的订阅号 > 其他订阅号 > 已验证健康的非订阅号 > 其他可用快照
+    const tier = paid ? (inPref ? 0 : 1) : inPref ? 2 : 3;
+    candidates.push({ account: a, tier, prefIdx, origIdx: i });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.prefIdx !== b.prefIdx && a.prefIdx >= 0 && b.prefIdx >= 0) {
+      return a.prefIdx - b.prefIdx;
+    }
+    return a.origIdx - b.origIdx;
+  });
+  return candidates[0].account;
+}
+
+/**
+ * Capture sanitized authentication status lines from Antigravity's language_server.log before relaunch overwrites it.
+ */
+export function captureLastLanguageServerAuthLines({
+  channel = 'stable',
+  platform = process.platform,
+  homedir = '',
+  maxLines = 10,
+} = {}) {
+  try {
+    const resolvedHome = homedir || os.homedir();
+    const appDirName = channel === 'insiders' ? 'Antigravity - Insiders' : 'Antigravity';
+    let logPath = '';
+    if (platform === 'darwin') {
+      logPath = path.join(resolvedHome, 'Library', 'Logs', appDirName, 'language_server.log');
+    } else if (platform === 'win32') {
+      const appData = process.env.APPDATA || path.join(resolvedHome, 'AppData', 'Roaming');
+      logPath = path.join(appData, appDirName, 'logs', 'language_server.log');
+    } else {
+      const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(resolvedHome, '.config');
+      logPath = path.join(xdgConfig, appDirName, 'logs', 'language_server.log');
+    }
+    if (!logPath || !fs.existsSync(logPath)) return [];
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size <= 0) return [];
+    const readSize = Math.min(stat.size, 32 * 1024);
+    const fd = fs.openSync(logPath, 'r');
+    let text = '';
+    try {
+      const buf = Buffer.allocUnsafe(readSize);
+      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const authRe =
+      /\[auth-status\]|Auth succeeded|AuthProvider|Failed to refresh|Stored OAuth|Stored token|invalid_grant|evicting token|has_valid_auth|loadCodeAssist|status=(?:401|403|429|5\d\d)/i;
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && authRe.test(line));
+    return lines.slice(-Math.max(1, maxLines)).map((line) => (line.length > 240 ? `${line.slice(0, 237)}...` : line));
+  } catch {
+    return [];
+  }
 }
 
 export function reorderAccounts(accountsFile, orderedIds) {
@@ -737,7 +901,8 @@ export function applyAccountSnapshot({
     target.appStorageAuth && Object.keys(target.appStorageAuth).length > 0
       ? target.appStorageAuth
       : {
-          'agy.onboarding.lastLoginUsername': JSON.stringify(target.email),
+          'agy.onboarding.lastLoginUsername': target.email,
+          'agy.onboarding.lastLoginIsGcpTos': 'false',
           'jetski.onboarding.lastLoginUsername': target.email,
         };
   writeAppStorageAuth(appSupportDir, appAuth);
@@ -884,6 +1049,9 @@ export async function switchAccountWithRestart({
     throw new Error('Antigravity 未能及时退出，已取消写入凭据');
   }
 
+  // 在重新拉起前保留上一份 language_server.log 中的关键认证行，避免被新进程覆写
+  const prevLsAuthLines = captureLastLanguageServerAuthLines({ channel, platform });
+
   // If user initiated batch wakeup from inside Antigravity, re-sample the underlying frontmost app
   // right after Antigravity exits so step 0 also avoids stealing focus on relaunch.
   if (background && platform === 'darwin' && (!prevFrontBundleId || isAntigravityBundleId(prevFrontBundleId))) {
@@ -913,7 +1081,7 @@ export async function switchAccountWithRestart({
   if (background && platform === 'darwin' && prevFrontBundleId) {
     scheduleMacFocusGuard(prevFrontBundleId);
   }
-  return applied;
+  return { ...applied, prevLsAuthLines };
 }
 
 export async function prepareNewAccountWithRestart({

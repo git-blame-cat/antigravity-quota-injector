@@ -444,16 +444,12 @@ export function evaluateConversationLiveTurnContext(cid, turnEls, now = Date.now
     lastTurnData && Number(lastTurnData.startTsMs) > 0
       ? Number(lastTurnData.startTsMs) + (Number(lastTurnData.wallDurationMs) || 0)
       : 0;
-  const dbStepActive = Boolean(
-    lastTurnData &&
-      !lastTurnData.completed &&
-      (!hasToolbar || (lastRecordedEndMs > 0 && now - lastRecordedEndMs < 120_000))
-  );
+  const trajMeta = state.trajMetaById[cidLower];
+  const trajMainRunning = Boolean(trajMeta && !trajMeta.killed && trajMeta.running);
 
   if (
     hasLiveTurnDom ||
-    (!hasToolbar && (composerBusy || hasOptimistic)) ||
-    dbStepActive
+    (!hasToolbar && (composerBusy || hasOptimistic || trajMainRunning))
   ) {
     state.liveTurnMainIdleSince = 0;
     return {

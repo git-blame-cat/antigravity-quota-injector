@@ -1520,7 +1520,8 @@ export function renderSidebarGroupsPanel(force = false) {
     return;
   }
 
-  const prevPanelScrollTop = panel.scrollTop || 0;
+  const prevScrollEl = panel.querySelector('[data-aq-grp-scroll]');
+  const prevPanelScrollTop = prevScrollEl?.scrollTop || panel.scrollTop || 0;
   const prevScrollTop = panel.querySelector('.aq-grp-body')?.scrollTop || 0;
 
   const smartExpanded = !state.smartActiveCollapsed;
@@ -1689,15 +1690,17 @@ export function renderSidebarGroupsPanel(force = false) {
       : '';
   const bodyHtml = `
     ${smartGroupsHtml}
-    <div class="aq-grp-top-wrap">
-      ${errHtml}
-      <div class="aq-grp-body"${bodyHeightStyle}>
-        ${groupsHtml}
-        ${rootAddRowHtml}
+    <div class="aq-grp-scroll" data-aq-grp-scroll="1">
+      <div class="aq-grp-top-wrap">
+        ${errHtml}
+        <div class="aq-grp-body"${bodyHeightStyle}>
+          ${groupsHtml}
+          ${rootAddRowHtml}
+        </div>
+        ${resizerHtml}
       </div>
-      ${resizerHtml}
+      ${recentSectionHtml}
     </div>
-    ${recentSectionHtml}
   `;
 
   panel.innerHTML = bodyHtml;
@@ -1712,7 +1715,8 @@ export function renderSidebarGroupsPanel(force = false) {
       if (nextBody) nextBody.scrollTop = prevScrollTop;
     }
     if (prevPanelScrollTop > 0) {
-      panel.scrollTop = prevPanelScrollTop;
+      const nextScrollEl = panel.querySelector('[data-aq-grp-scroll]');
+      if (nextScrollEl) nextScrollEl.scrollTop = prevPanelScrollTop;
     }
   }
 
@@ -2641,7 +2645,9 @@ export function ensureSidebarGroupsPanel() {
     ignoreSelector: 'textarea, input, [data-aq-scroll-native], #aq-group-menu, #aq-grp-ctx-menu, #aq-file-ctx-menu',
     resolveMeta: (el) => {
       if (!el) return null;
-      if (el.id === 'aq-conv-groups') return { key: 'panel', allowY: true, insetRight: 4 };
+      if (el.classList?.contains('aq-grp-scroll')) {
+        return { key: 'panel', allowY: true, clipSelector: '#aq-conv-groups', insetRight: 4 };
+      }
       if (el.getAttribute?.('data-testid') === 'conversation-list-sidebar') {
         return { key: 'projects', allowY: true, insetRight: 4 };
       }

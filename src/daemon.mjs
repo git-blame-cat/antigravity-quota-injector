@@ -19,6 +19,7 @@ import {
   readAssetText,
   readPackageVersion,
   readUserConfig,
+  sendSystemNotification,
   writeUserConfig,
 } from './daemon-config.mjs';
 import {
@@ -46,12 +47,15 @@ export {
 };
 
 import {
+  captureLastLanguageServerAuthLines,
   deleteAccount,
   getAccountSwitchSupport,
   listAccounts,
+  markAccountAuthStatus,
   prepareNewAccountWithRestart,
   readLastLoginEmail,
   reorderAccounts,
+  selectFallbackAccount,
   snapshotCurrentAccount,
   switchAccountWithRestart,
   updateAccountQuotaSnapshot,
@@ -72,6 +76,8 @@ import {
 } from './conversation-groups.mjs';
 import {
   createFollowAppController,
+  getMacFrontmostBundleId,
+  isAntigravityBundleId,
   isAntigravityProcessRunning,
   readAntigravityHostVersion,
   stopDaemonPid,
@@ -210,6 +216,72 @@ export async function runDaemon({
   let externalRestartInFlight = false;
   let wakeLoop = null;
   let sleepTimer = null;
+  let postSwitchAuthGuard = null;
+  let lastHealthyEmail = '';
+  let batchHealthyEmails = [];
+
+  const clearPostSwitchAuthGuard = () => {
+    postSwitchAuthGuard = null;
+  };
+
+  const recordHealthyAccountEmail = (email, { fromBatch = false } = {}) => {
+    const clean = String(email || '').trim();
+    if (!clean) return;
+    lastHealthyEmail = clean;
+    if (fromBatch) {
+      const lower = clean.toLowerCase();
+      if (!batchHealthyEmails.some((e) => e.toLowerCase() === lower)) {
+        batchHealthyEmails.push(clean);
+      }
+    }
+  };
+
+  const armPostSwitchAuthGuard = ({
+    mode = 'interactive',
+    targetAccountId = '',
+    targetEmail = '',
+    originFailedEmail = '',
+    originFailureReason = '',
+    recoveryAttempts = 0,
+    excludedIds = [],
+    prevLsAuthLines = [],
+    fromBatchReturn = false,
+  } = {}) => {
+    const excludedSet = new Set(
+      (Array.isArray(excludedIds) ? excludedIds : [...(excludedIds || [])])
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    postSwitchAuthGuard = {
+      mode,
+      targetAccountId: String(targetAccountId || '').trim(),
+      targetEmail: String(targetEmail || '').trim(),
+      originFailedEmail: String(originFailedEmail || '').trim(),
+      originFailureReason: String(originFailureReason || '').trim(),
+      startedAt: Date.now(),
+      unauthObservedAt: 0,
+      lastProbeAt: 0,
+      lastAuthValid: null,
+      lastAuthReason: '',
+      lastFailureKey: '',
+      recoveryAttempts: Number(recoveryAttempts) || 0,
+      excludedIds: excludedSet,
+      prevLsAuthLines: Array.isArray(prevLsAuthLines) ? prevLsAuthLines : [],
+      fromBatchReturn: Boolean(fromBatchReturn),
+      handling: false,
+    };
+  };
+
+  const logAuthGuardDiagnostics = (guard, reason) => {
+    log(`[auth-guard] target=${guard?.targetEmail || guard?.targetAccountId || 'unknown'} mode=${guard?.mode} failed: ${reason || 'unknown'}`);
+    if (Array.isArray(guard?.prevLsAuthLines) && guard.prevLsAuthLines.length > 0) {
+      log(`[auth-guard] prev language_server.log auth lines:\n  ${guard.prevLsAuthLines.join('\n  ')}`);
+    }
+    const liveLines = captureLastLanguageServerAuthLines({ channel });
+    if (liveLines.length > 0) {
+      log(`[auth-guard] failed launch language_server.log auth lines:\n  ${liveLines.join('\n  ')}`);
+    }
+  };
 
   const wakeDaemonLoop = () => {
     if (sleepTimer) {
@@ -744,11 +816,116 @@ export async function runDaemon({
     }
   };
 
+  const recoverToFallbackAccount = async ({
+    failedAccountId = '',
+    failedEmail = '',
+    originFailedEmail = '',
+    originFailureReason = '',
+    recoveryAttempts = 0,
+    excludedIds = [],
+    reason = '登录态校验未通过',
+    background = false,
+    fromBatchReturn = false,
+  } = {}) => {
+    const maxRecoveryAttempts = 3;
+    const nextExclude = new Set(
+      (Array.isArray(excludedIds) ? excludedIds : [...(excludedIds || [])])
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (failedAccountId) nextExclude.add(String(failedAccountId).trim().toLowerCase());
+    if (failedEmail) nextExclude.add(String(failedEmail).trim().toLowerCase());
+
+    const rootFailedEmail = originFailedEmail || failedEmail || failedAccountId;
+    const rootFailureReason = originFailureReason || reason;
+    const preferredIds = [...batchHealthyEmails, lastHealthyEmail].filter(Boolean);
+    const fallback =
+      recoveryAttempts < maxRecoveryAttempts
+        ? selectFallbackAccount({
+            accountsFile: paths.accountsFile,
+            excludeIds: nextExclude,
+            preferredIds,
+          })
+        : null;
+
+    if (!fallback) {
+      const errMsg = `账号 ${rootFailedEmail} 登录校验未通过（${rootFailureReason}），且暂无可用备用账号，请检查网络或重新登录`;
+      log(`[auth-guard] fallback exhausted: ${errMsg}`);
+      if (!fromBatchReturn || !batchStore.getRaw().active) {
+        sendSystemNotification({
+          title: 'Antigravity 账号登录态异常',
+          message: errMsg,
+        });
+        await pushAccountsToAllSessions({ busy: false, error: errMsg });
+      }
+      return { recovered: false, error: errMsg };
+    }
+
+    const statusMsg = `${failedEmail || failedAccountId} 登录校验未通过，正自动切换至正常账号 ${fallback.email}…`;
+    log(`[auth-guard] auto-switching to fallback account ${fallback.email} (attempt ${recoveryAttempts + 1}/${maxRecoveryAttempts})...`);
+    windowManager.extendPendingRestoreForRelaunch({
+      prevTargetIds: new Set(attached.keys()),
+    });
+    latestLiveQuota = null;
+    switchInFlight = true;
+    await pushAccountsToAllSessions({
+      activeEmail: fallback.email,
+      busy: true,
+      status: statusMsg,
+    });
+
+    let switched = null;
+    let switchErr = '';
+    try {
+      switched = await switchAccountWithRestart({
+        accountId: fallback.id || fallback.email,
+        accountsFile: paths.accountsFile,
+        appSupportDir: paths.appSupportDir,
+        channel,
+        background,
+      });
+    } catch (err) {
+      switchErr = String(err?.message || '自动切换备用账号失败');
+      log(`[auth-guard] fallback switch to ${fallback.email} failed: ${switchErr}`);
+    } finally {
+      switchInFlight = false;
+      targetAttachTracker.reset();
+    }
+
+    if (switchErr) {
+      if (!fromBatchReturn || !batchStore.getRaw().active) {
+        await pushAccountsToAllSessions({ busy: false, error: switchErr });
+      }
+      return { recovered: false, error: switchErr };
+    }
+
+    armPostSwitchAuthGuard({
+      mode: 'interactive',
+      targetAccountId: switched?.id || fallback.id,
+      targetEmail: switched?.email || fallback.email,
+      originFailedEmail: rootFailedEmail,
+      originFailureReason: rootFailureReason,
+      recoveryAttempts: recoveryAttempts + 1,
+      excludedIds: nextExclude,
+      prevLsAuthLines: switched?.prevLsAuthLines || [],
+      fromBatchReturn,
+    });
+    if (fromBatchReturn && batchStore.getRaw().active) {
+      batchStore.getRaw().stepPhaseStartedAt = Date.now();
+    }
+    return { recovered: true, fallbackEmail: switched?.email || fallback.email };
+  };
+
+  let failCurrentBatchStep = async () => false;
+  let finishBatchReturnVerification = async () => null;
+
   const {
     pushBatchKeepAliveToSession,
     pushBatchKeepAliveToAllSessions,
     checkBatchKeepAliveTimeouts,
     handleBatchKeepAliveAction,
+    failCurrentBatchStep: failBatchStepImpl,
+    finishBatchReturnVerification: finishBatchReturnVerificationImpl,
   } = createDaemonBatchKeepAliveManager({
     batchStore,
     attached,
@@ -776,7 +953,17 @@ export async function runDaemon({
     usageStatsManager,
     pushQuotaSummaryToAllSessions,
     triggerTick: () => tick(),
+    armPostSwitchAuthGuard,
+    clearPostSwitchAuthGuard,
+    hasPostSwitchAuthGuard: () => Boolean(postSwitchAuthGuard),
+    recordHealthyAccountEmail,
+    clearBatchHealthyEmails: () => {
+      batchHealthyEmails = [];
+    },
+    recoverFromFailedReturn: recoverToFallbackAccount,
   });
+  failCurrentBatchStep = failBatchStepImpl;
+  finishBatchReturnVerification = finishBatchReturnVerificationImpl;
 
   const handleGroupAction = async (session, msg) => {
     const type = String(msg?.type || '');
@@ -972,6 +1159,7 @@ export async function runDaemon({
       }
       if (type === 'add-account' || type === 'prepare-add') {
         if (switchInFlight || batchStore.getRaw().active) return;
+        clearPostSwitchAuthGuard();
         latestLiveQuota = null;
         switchInFlight = true;
         await pushAccountsToAllSessions({
@@ -1029,6 +1217,7 @@ export async function runDaemon({
           expectedMainCount,
         } = switchSnap;
         const prevTargetIds = new Set(attached.keys());
+        clearPostSwitchAuthGuard();
         windowManager.clearPendingRestore();
         latestLiveQuota = null;
         switchInFlight = true;
@@ -1038,9 +1227,10 @@ export async function runDaemon({
           status: '正在切换账号并重启 Antigravity…',
         });
         let switchErr = null;
+        let switchedResult = null;
         try {
           log(`[accounts] switching account to ${String(msg?.id || '')} (restarting Antigravity)...`);
-          await switchAccountWithRestart({
+          switchedResult = await switchAccountWithRestart({
             accountId: msg?.id,
             accountsFile: paths.accountsFile,
             appSupportDir: paths.appSupportDir,
@@ -1063,13 +1253,21 @@ export async function runDaemon({
             busy: false,
             error: String(switchErr?.message || '切换账号失败'),
           });
-        } else if (detachedToRestore.length > 0 || mainToRestore.length > 0 || focusTarget) {
-          schedulePostRestartRestore({
-            items: detachedToRestore,
-            mainItems: mainToRestore,
-            focusTarget,
-            expectedMainCount,
-            prevTargetIds,
+        } else {
+          if (detachedToRestore.length > 0 || mainToRestore.length > 0 || focusTarget) {
+            schedulePostRestartRestore({
+              items: detachedToRestore,
+              mainItems: mainToRestore,
+              focusTarget,
+              expectedMainCount,
+              prevTargetIds,
+            });
+          }
+          armPostSwitchAuthGuard({
+            mode: 'interactive',
+            targetAccountId: switchedResult?.id || msg?.id,
+            targetEmail: switchedResult?.email || '',
+            prevLsAuthLines: switchedResult?.prevLsAuthLines || [],
           });
         }
       }
@@ -1382,10 +1580,13 @@ export async function runDaemon({
     const sessionEntries = [...attached.entries()];
     let prunedAnySession = false;
     const tickLayoutEntries = [];
+    const mainAuthSamples = [];
     const isWin32 = process.platform === 'win32';
+    const uiAuthFrag =
+      'const pn = String(location.pathname || ""); const wb = !d && Boolean(document.querySelector("[data-testid=\\"sidebar-split\\"], .bg-sidebar, [data-testid=\\"conversation-view\\"]")); const ob = !d && (pn === "/onboarding" || pn.startsWith("/onboarding/")); const ua = !d && Boolean(document.querySelector("[data-testid=\\"unauthenticated-standalone-overlay\\"]"));';
     const tickStateExpr = isWin32
-      ? '(() => { const d = document.documentElement?.getAttribute?.("data-aq-detached-chat") === "1"; const t = String(document.title || "").trim(); const f = Boolean(document.hasFocus && document.hasFocus()); const fa = Number(window.__aqLastFocusAt || 0) || 0; const mx = window.outerWidth >= ((window.screen?.availWidth || 0) - 4) && window.outerHeight >= ((window.screen?.availHeight || 0) - 4); return { v: window.__aq_version || "", h: Boolean(window.__aqHydrated), d, cid: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : "", t, f, fa, b: !document.hidden ? { x: Math.round(window.screenX), y: Math.round(window.screenY), width: Math.round(window.outerWidth), height: Math.round(window.outerHeight), maximized: mx } : null }; })()'
-      : '(() => { const d = document.documentElement?.getAttribute?.("data-aq-detached-chat") === "1"; const t = String(document.title || "").trim(); const f = Boolean(document.hasFocus && document.hasFocus()); const fa = Number(window.__aqLastFocusAt || 0) || 0; return { v: window.__aq_version || "", h: Boolean(window.__aqHydrated), d, cid: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : "", t, f, fa, b: !document.hidden ? { x: Math.round(window.screenX), y: Math.round(window.screenY), width: Math.round(window.outerWidth), height: Math.round(window.outerHeight), maximized: false } : null }; })()';
+      ? `(() => { const d = document.documentElement?.getAttribute?.("data-aq-detached-chat") === "1"; const t = String(document.title || "").trim(); const f = Boolean(document.hasFocus && document.hasFocus()); const fa = Number(window.__aqLastFocusAt || 0) || 0; const mx = window.outerWidth >= ((window.screen?.availWidth || 0) - 4) && window.outerHeight >= ((window.screen?.availHeight || 0) - 4); ${uiAuthFrag} return { v: window.__aq_version || "", h: Boolean(window.__aqHydrated), d, wb, ob, ua, cid: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : "", t, f, fa, b: !document.hidden ? { x: Math.round(window.screenX), y: Math.round(window.screenY), width: Math.round(window.outerWidth), height: Math.round(window.outerHeight), maximized: mx } : null }; })()`
+      : `(() => { const d = document.documentElement?.getAttribute?.("data-aq-detached-chat") === "1"; const t = String(document.title || "").trim(); const f = Boolean(document.hasFocus && document.hasFocus()); const fa = Number(window.__aqLastFocusAt || 0) || 0; ${uiAuthFrag} return { v: window.__aq_version || "", h: Boolean(window.__aqHydrated), d, wb, ob, ua, cid: window.__aqGetWatchedCascadeId ? window.__aqGetWatchedCascadeId() : "", t, f, fa, b: !document.hidden ? { x: Math.round(window.screenX), y: Math.round(window.screenY), width: Math.round(window.outerWidth), height: Math.round(window.outerHeight), maximized: false } : null }; })()`;
 
     const tickResults = await Promise.allSettled(
       sessionEntries.map(async ([id, session]) => {
@@ -1453,6 +1654,14 @@ export async function runDaemon({
                 sanitizeWindowBounds(session.lastKnownBounds) ||
                 sanitizeWindowBounds(session.lastDetachedBounds),
             });
+            if (pageState.d !== true && !detachedWindows.isDetachedTarget(id)) {
+              mainAuthSamples.push({
+                session,
+                wb: pageState.wb === true,
+                ob: pageState.ob === true,
+                ua: pageState.ua === true,
+              });
+            }
           }
           await syncTurnsForSession(session, false, { skipCidProbe: Boolean(pageState?.v) });
         }
@@ -1484,6 +1693,7 @@ export async function runDaemon({
     }
     await pushDetachedWindowsToAllSessions();
     await checkBatchKeepAliveTimeouts();
+    await evaluatePostSwitchAuthGuard(mainAuthSamples);
     armColdStartLayoutRestoreIfNeeded();
     maybeRunPendingDetachedRestore();
     let activeHostCount = 0;
@@ -1492,6 +1702,189 @@ export async function runDaemon({
     }
     observeSteadyWindowLayout(tickLayoutEntries, activeHostCount, prunedAnySession);
     return { liveCount: liveIds.size, attachedCount: attached.size };
+  };
+
+  const evaluatePostSwitchAuthGuard = async (mainAuthSamples = []) => {
+    const guard = postSwitchAuthGuard;
+    if (!guard || guard.handling || stopping || switchInFlight || externalRestartInFlight || attachingPromises.size > 0) {
+      return;
+    }
+
+    const now = Date.now();
+    // 兜底总上限：若窗口长期既未进工作台也未进入登录页，释放守卫避免长期停留在 350ms 轮询
+    if (now - guard.startedAt >= 35_000) {
+      if (postSwitchAuthGuard === guard) {
+        postSwitchAuthGuard = null;
+      }
+      if (guard.fromBatchReturn && batchStore.getRaw().active) {
+        await finishBatchReturnVerification({
+          fallbackEmail: guard.originFailedEmail ? (guard.targetEmail || guard.targetAccountId) : '',
+          originFailedReason: guard.originFailureReason,
+        });
+      }
+      return;
+    }
+
+    const samples = Array.isArray(mainAuthSamples) ? mainAuthSamples : [];
+    if (samples.length === 0) return;
+
+    if (samples.some((p) => p.wb && !p.ob && !p.ua)) {
+      const targetIdOrEmail = guard.targetEmail || guard.targetAccountId;
+      try {
+        markAccountAuthStatus({
+          accountsFile: paths.accountsFile,
+          accountId: guard.targetAccountId || guard.targetEmail,
+          ok: true,
+        });
+      } catch {}
+      recordHealthyAccountEmail(targetIdOrEmail, {
+        fromBatch: Boolean(batchStore.getRaw().active),
+      });
+      if (postSwitchAuthGuard === guard) {
+        postSwitchAuthGuard = null;
+      }
+      if (guard.fromBatchReturn && batchStore.getRaw().active) {
+        await finishBatchReturnVerification({
+          fallbackEmail: guard.originFailedEmail ? targetIdOrEmail : '',
+          originFailedReason: guard.originFailureReason,
+        });
+      } else if (guard.originFailedEmail) {
+        const reasonSeg = guard.originFailureReason ? `（${guard.originFailureReason}）` : '';
+        const okMsg = `账号 ${guard.originFailedEmail} 登录校验未通过${reasonSeg}，已自动切换至正常账号 ${targetIdOrEmail}`;
+        sendSystemNotification({
+          title: 'Antigravity 已自动切至正常账号',
+          message: okMsg,
+        });
+        await pushAccountsToAllSessions({
+          activeEmail: targetIdOrEmail,
+          busy: false,
+          status: okMsg,
+        });
+      }
+      return;
+    }
+
+    const unauthSample = samples.find((p) => p.ob || p.ua);
+    if (!unauthSample) return;
+
+    if (!guard.unauthObservedAt) {
+      guard.unauthObservedAt = now;
+    }
+
+    // 仅在首次/每隔 2.5s 对单个窗口查询一次 GetAuthStatus，避免 350ms 高频轮询刺激服务端风控
+    if (now - guard.lastProbeAt >= 2_500) {
+      guard.lastProbeAt = now;
+      const probeExpr = `(async () => {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        try {
+          const csrf = String(window.__APP_CONFIG__?.csrfToken || localStorage.getItem('agy_session_csrf_token') || '').trim();
+          const res = await fetch('/exa.language_server_pb.LanguageServerService/GetAuthStatus', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(csrf ? { 'x-codeium-csrf-token': csrf } : {}),
+            },
+            body: '{}',
+            ...(ctrl ? { signal: ctrl.signal } : {}),
+          });
+          if (!res.ok) return { authValid: null, authReason: 'GetAuthStatus HTTP ' + res.status, failureKey: '' };
+          const json = await res.json().catch(() => null);
+          const ar = json?.authResult || json?.response?.authResult || null;
+          if (!ar || typeof ar.hasValidAuth !== 'boolean') {
+            return { authValid: null, authReason: '', failureKey: '' };
+          }
+          if (ar.hasValidAuth) {
+            return { authValid: true, authReason: '', failureKey: '' };
+          }
+          const fd = ar.failureDetails || {};
+          const failureKey =
+            (fd.verificationRequired && 'verificationRequired') ||
+            (fd.tosViolation && 'tosViolation') ||
+            (fd.ineligible && 'ineligible') ||
+            (fd.licenseRequired && 'licenseRequired') ||
+            (fd.projectRequired && 'projectRequired') ||
+            (fd.generalError && (fd.generalError.reason || 'generalError')) ||
+            '';
+          return {
+            authValid: false,
+            authReason: String(ar.uiMessage || failureKey || 'hasValidAuth=false').trim(),
+            failureKey: String(failureKey || '').trim(),
+          };
+        } catch {
+          return null;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      })()`;
+      const probeRes = await unauthSample.session.client
+        .send('Runtime.evaluate', {
+          expression: probeExpr,
+          awaitPromise: true,
+          returnByValue: true,
+        })
+        .catch(() => null);
+      if (postSwitchAuthGuard !== guard || guard.handling || stopping || switchInFlight || externalRestartInFlight) {
+        return;
+      }
+      const val = probeRes?.result?.result?.value;
+      if (val && typeof val === 'object') {
+        guard.lastAuthValid = val.authValid;
+        if (val.authReason) guard.lastAuthReason = val.authReason;
+        if (val.failureKey) guard.lastFailureKey = val.failureKey;
+      }
+    }
+
+    const unauthElapsed = Date.now() - guard.unauthObservedAt;
+    const isDefinitiveFailure = /^(?:verificationRequired|tosViolation|ineligible|licenseRequired|projectRequired)$/.test(
+      guard.lastFailureKey
+    );
+    const confirmedInvalid =
+      guard.lastAuthValid === false && (isDefinitiveFailure ? unauthElapsed >= 1_500 : unauthElapsed >= 3_500);
+    const timedOutUnauth = unauthElapsed >= 12_000;
+    if (!confirmedInvalid && !timedOutUnauth) return;
+
+    const reason =
+      guard.lastAuthReason ||
+      (guard.lastAuthValid === false ? '登录校验未通过' : '页面停留在登录页');
+    guard.handling = true;
+    try {
+      markAccountAuthStatus({
+        accountsFile: paths.accountsFile,
+        accountId: guard.targetAccountId || guard.targetEmail,
+        ok: false,
+        reason,
+      });
+    } catch {}
+    logAuthGuardDiagnostics(guard, reason);
+    if (postSwitchAuthGuard === guard) {
+      postSwitchAuthGuard = null;
+    }
+
+    if (guard.mode === 'batch-step' && batchStore.getRaw().active) {
+      await failCurrentBatchStep(reason);
+      return;
+    }
+
+    const frontBundle = process.platform === 'darwin' ? getMacFrontmostBundleId() : '';
+    const runInBackground =
+      guard.fromBatchReturn && Boolean(frontBundle && !isAntigravityBundleId(frontBundle));
+    const recovery = await recoverToFallbackAccount({
+      failedAccountId: guard.targetAccountId,
+      failedEmail: guard.targetEmail,
+      originFailedEmail: guard.originFailedEmail,
+      originFailureReason: guard.originFailureReason,
+      recoveryAttempts: guard.recoveryAttempts,
+      excludedIds: guard.excludedIds,
+      reason,
+      background: runInBackground,
+      fromBatchReturn: guard.fromBatchReturn,
+    });
+    if (!recovery?.recovered && guard.fromBatchReturn && batchStore.getRaw().active) {
+      await finishBatchReturnVerification({
+        failedReturnError: recovery?.error || reason,
+      });
+    }
   };
 
   const tick = () => {
@@ -1597,7 +1990,10 @@ export async function runDaemon({
   try {
     while (!stopping) {
       await new Promise((r) => {
-        const pollMs = detachedWindows.hasActivePending() || windowManager.hasPendingRestore() ? 350 : 1500;
+        const pollMs =
+          detachedWindows.hasActivePending() || windowManager.hasPendingRestore() || Boolean(postSwitchAuthGuard)
+            ? 350
+            : 1500;
         wakeLoop = r;
         sleepTimer = setTimeout(() => {
           sleepTimer = null;

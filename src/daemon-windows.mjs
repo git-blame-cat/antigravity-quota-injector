@@ -1151,6 +1151,17 @@ export function createDaemonWindowManager({
     clearPendingRestore: () => {
       pendingDetachedRestore = null;
     },
+    extendPendingRestoreForRelaunch: ({ prevTargetIds = null, extraMs = 35_000 } = {}) => {
+      if (!pendingDetachedRestore || pendingDetachedRestore.running) return false;
+      if (prevTargetIds) {
+        for (const id of prevTargetIds) {
+          if (id) pendingDetachedRestore.prevTargetIds.add(id);
+        }
+      }
+      pendingDetachedRestore.firstReadyAt = 0;
+      pendingDetachedRestore.expiresAt = Math.max(pendingDetachedRestore.expiresAt, Date.now() + extraMs);
+      return true;
+    },
     resetPendingLayoutSig: () => {
       pendingWindowLayoutSig = '';
     },

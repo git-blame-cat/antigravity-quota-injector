@@ -38,6 +38,12 @@ export function createDaemonBatchKeepAliveManager({
   usageStatsManager,
   pushQuotaSummaryToAllSessions,
   triggerTick,
+  armPostSwitchAuthGuard = () => {},
+  clearPostSwitchAuthGuard = () => {},
+  hasPostSwitchAuthGuard = () => false,
+  recordHealthyAccountEmail = () => {},
+  clearBatchHealthyEmails = () => {},
+  recoverFromFailedReturn = async () => ({ recovered: false }),
 }) {
   let batchDriverInFlight = false;
   let batchSavedDetachedItems = [];
@@ -57,6 +63,42 @@ export function createDaemonBatchKeepAliveManager({
 
   const pushBatchKeepAliveToAllSessions = async () => {
     await Promise.allSettled([...attached.values()].map((s) => pushBatchKeepAliveToSession(s)));
+  };
+
+  const finishBatchReturnVerification = async ({
+    failedReturnError = '',
+    fallbackEmail = '',
+    originFailedReason = '',
+    skippedReturn = false,
+  } = {}) => {
+    const raw = batchStore.getRaw();
+    if (!raw.active) return null;
+    clearSavedBatchWindows();
+    const finished = batchStore.markFinished({
+      failedReturnError,
+      skippedReturn,
+      fallbackEmail,
+      originFailedReason,
+    });
+    log(`[batch-keepalive] finished (${finished.phase}): ${finished.statusText} | ${finished.summaryText}`);
+    sendSystemNotification({
+      title:
+        finished.phase === 'failed'
+          ? 'Antigravity 一键唤醒结束（切回失败）'
+          : finished.allSucceeded
+            ? 'Antigravity 一键唤醒已完成'
+            : 'Antigravity 一键唤醒结束',
+      message: `${finished.summaryText}，${finished.statusText}`,
+    });
+    const isFailed = finished.phase === 'failed';
+    await pushBatchKeepAliveToAllSessions();
+    await pushAccountsToAllSessions({
+      ...(fallbackEmail ? { activeEmail: fallbackEmail } : {}),
+      busy: false,
+      error: isFailed ? failedReturnError || finished.statusText : '',
+      status: isFailed ? '' : finished.statusText,
+    });
+    return finished;
   };
 
   const consumeAndRestoreBatchWindows = ({ prevTargetIds, inBackground = false } = {}) => {
@@ -83,6 +125,7 @@ export function createDaemonBatchKeepAliveManager({
     batchDriverInFlight = true;
     try {
       if (raw.cancelRequested) {
+        clearPostSwitchAuthGuard();
         clearSavedBatchWindows();
         batchStore.markCancelled();
         await pushBatchKeepAliveToAllSessions();
@@ -92,24 +135,64 @@ export function createDaemonBatchKeepAliveManager({
 
       const activeSessions = [...attached.values()];
       const lastItem = raw.items.length > 0 ? raw.items[raw.items.length - 1] : null;
+      const lastOriginFailed = Boolean(lastItem?.isOrigin && lastItem.status === 'failed');
       const alreadyOnOrigin =
         !raw.switchedAwayOnce ||
         (Boolean(lastItem?.isOrigin) &&
+          !lastOriginFailed &&
           Boolean(raw.originEmail) &&
           activeSessions.some(
             (s) => String(s?.activeEmail || '').trim().toLowerCase() === raw.originEmail.toLowerCase()
           ));
 
       if (alreadyOnOrigin) {
-        clearSavedBatchWindows();
-        const finished = batchStore.markFinished({ skippedReturn: true });
-        log(`[batch-keepalive] finished (${finished.phase}): ${finished.statusText} | ${finished.summaryText}`);
-        sendSystemNotification({
-          title: finished.allSucceeded ? 'Antigravity 一键唤醒已完成' : 'Antigravity 一键唤醒结束',
-          message: `${finished.summaryText}，${finished.statusText}`,
+        clearPostSwitchAuthGuard();
+        await finishBatchReturnVerification({ skippedReturn: true });
+        return;
+      }
+
+      if (lastOriginFailed) {
+        raw.phase = 'returning';
+        raw.assignedSessionId = '';
+        raw.assignedStepToken = '';
+        raw.activePoolLabel = '';
+        raw.stepPhaseStartedAt = Date.now();
+        const prevIdsBeforeFallback = new Set(attached.keys());
+        const frontBeforeFallback = process.platform === 'darwin' ? getMacFrontmostBundleId() : '';
+        const fallbackInBackground = Boolean(frontBeforeFallback && !isAntigravityBundleId(frontBeforeFallback));
+        consumeAndRestoreBatchWindows({
+          prevTargetIds: prevIdsBeforeFallback,
+          inBackground: fallbackInBackground,
         });
+        const failedIds = raw.items
+          .filter((it) => it.status === 'failed')
+          .flatMap((it) => [it.accountId, it.email])
+          .filter(Boolean);
+        const failReason = String(lastItem?.detail || '登录态校验未通过');
+        const recovery = await recoverFromFailedReturn({
+          failedAccountId: raw.originAccountId,
+          failedEmail: raw.originEmail,
+          excludedIds: [raw.originAccountId, raw.originEmail, ...failedIds],
+          reason: failReason,
+          background: fallbackInBackground,
+          fromBatchReturn: true,
+        });
+        if (!recovery?.recovered) {
+          await finishBatchReturnVerification({
+            failedReturnError: recovery?.error || `起始账号校验未通过：${failReason}`,
+          });
+          void triggerTick();
+          return;
+        }
+        raw.stepPhaseStartedAt = Date.now();
+        raw.statusText = `起始账号 ${raw.originEmail} 校验未通过，正验证自动切入的正常账号 ${recovery.fallbackEmail}…`;
         await pushBatchKeepAliveToAllSessions();
-        await pushAccountsToAllSessions({ busy: false, status: finished.statusText });
+        await pushAccountsToAllSessions({
+          activeEmail: recovery.fallbackEmail,
+          busy: true,
+          status: raw.statusText,
+        });
+        void triggerTick();
         return;
       }
 
@@ -117,6 +200,7 @@ export function createDaemonBatchKeepAliveManager({
       raw.assignedSessionId = '';
       raw.assignedStepToken = '';
       raw.activePoolLabel = '';
+      raw.stepPhaseStartedAt = Date.now();
       raw.statusText = `全部唤醒完成，正在切回 ${raw.originEmail}…`;
       await pushBatchKeepAliveToAllSessions();
       await pushAccountsToAllSessions({ busy: true, status: raw.statusText });
@@ -124,12 +208,14 @@ export function createDaemonBatchKeepAliveManager({
       const prevIdsBeforeReturn = new Set(attached.keys());
       const frontBeforeReturn = process.platform === 'darwin' ? getMacFrontmostBundleId() : '';
       const returnInBackground = Boolean(frontBeforeReturn && !isAntigravityBundleId(frontBeforeReturn));
+      clearPostSwitchAuthGuard();
       clearLatestLiveQuota();
       setSwitchInFlight(true);
       let failedReturnError = '';
+      let returnedSwitch = null;
       try {
         log(`[batch-keepalive] returning to origin account ${raw.originEmail}...`);
-        await switchAccountWithRestart({
+        returnedSwitch = await switchAccountWithRestart({
           accountId: raw.originAccountId,
           accountsFile: paths.accountsFile,
           appSupportDir: paths.appSupportDir,
@@ -143,32 +229,31 @@ export function createDaemonBatchKeepAliveManager({
         setSwitchInFlight(false);
         targetAttachTracker.reset();
       }
-      if (!failedReturnError) {
-        consumeAndRestoreBatchWindows({
-          prevTargetIds: prevIdsBeforeReturn,
-          inBackground: returnInBackground,
-        });
-      } else {
-        clearSavedBatchWindows();
+      if (failedReturnError) {
+        await finishBatchReturnVerification({ failedReturnError });
+        void triggerTick();
+        return;
       }
 
-      const finished = batchStore.markFinished({ failedReturnError });
-      log(`[batch-keepalive] finished (${finished.phase}): ${finished.statusText} | ${finished.summaryText}`);
-      sendSystemNotification({
-        title:
-          finished.phase === 'failed'
-            ? 'Antigravity 一键唤醒结束（切回失败）'
-            : finished.allSucceeded
-              ? 'Antigravity 一键唤醒已完成'
-              : 'Antigravity 一键唤醒结束',
-        message: `${finished.summaryText}，${finished.statusText}`,
+      consumeAndRestoreBatchWindows({
+        prevTargetIds: prevIdsBeforeReturn,
+        inBackground: returnInBackground,
       });
+      armPostSwitchAuthGuard({
+        mode: 'interactive',
+        targetAccountId: raw.originAccountId,
+        targetEmail: raw.originEmail,
+        excludedIds: raw.items
+          .filter((it) => it.status === 'failed')
+          .flatMap((it) => [it.accountId, it.email])
+          .filter(Boolean),
+        prevLsAuthLines: returnedSwitch?.prevLsAuthLines || [],
+        fromBatchReturn: true,
+      });
+      raw.stepPhaseStartedAt = Date.now();
+      raw.statusText = `已切回 ${raw.originEmail}，正在确认工作台登录态…`;
       await pushBatchKeepAliveToAllSessions();
-      await pushAccountsToAllSessions({
-        busy: false,
-        error: failedReturnError,
-        status: failedReturnError ? '' : finished.statusText,
-      });
+      await pushAccountsToAllSessions({ busy: true, status: raw.statusText });
       void triggerTick();
     } finally {
       batchDriverInFlight = false;
@@ -215,12 +300,14 @@ export function createDaemonBatchKeepAliveManager({
         ? Boolean(frontBeforeFinalOrigin && !isAntigravityBundleId(frontBeforeFinalOrigin))
         : true;
 
+      clearPostSwitchAuthGuard();
       clearLatestLiveQuota();
       setSwitchInFlight(true);
       let switchError = '';
+      let switchedResult = null;
       try {
         log(`[batch-keepalive] switching to ${item.email} (${nextIndex + 1}/${raw.items.length})...`);
-        await switchAccountWithRestart({
+        switchedResult = await switchAccountWithRestart({
           accountId: item.accountId,
           accountsFile: paths.accountsFile,
           appSupportDir: paths.appSupportDir,
@@ -248,6 +335,7 @@ export function createDaemonBatchKeepAliveManager({
           item.status = 'cancelled';
           item.detail = '已取消';
         }
+        clearPostSwitchAuthGuard();
         clearSavedBatchWindows();
         batchStore.markCancelled();
         await pushBatchKeepAliveToAllSessions();
@@ -269,6 +357,12 @@ export function createDaemonBatchKeepAliveManager({
       item.status = 'waiting_ready';
       item.detail = '等待配额就绪';
       raw.statusText = `已切至 ${item.email}，等待页面与配额就绪…`;
+      armPostSwitchAuthGuard({
+        mode: 'batch-step',
+        targetAccountId: item.accountId,
+        targetEmail: item.email,
+        prevLsAuthLines: switchedResult?.prevLsAuthLines || [],
+      });
       await pushBatchKeepAliveToAllSessions();
       void triggerTick();
     } finally {
@@ -301,6 +395,7 @@ export function createDaemonBatchKeepAliveManager({
     if (!item) return;
     const elapsed = Date.now() - raw.stepPhaseStartedAt;
     if (raw.phase === 'waiting_ready' && elapsed > 35_000) {
+      clearPostSwitchAuthGuard();
       item.status = 'failed';
       item.detail = '页面或登录状态就绪超时';
       await advanceBatchAfterCurrentItem();
@@ -308,6 +403,8 @@ export function createDaemonBatchKeepAliveManager({
       item.status = 'failed';
       item.detail = '唤醒执行超时';
       await advanceBatchAfterCurrentItem();
+    } else if (raw.phase === 'returning' && !hasPostSwitchAuthGuard() && elapsed > 35_000) {
+      await finishBatchReturnVerification();
     }
   };
 
@@ -323,10 +420,12 @@ export function createDaemonBatchKeepAliveManager({
       if (!raw.active) return;
       raw.cancelRequested = true;
       if (isSwitchInFlight() || batchDriverInFlight) {
+        clearPostSwitchAuthGuard();
         raw.statusText = '正在取消，等待当前重启步骤结束后停在当前账号…';
         await pushBatchKeepAliveToAllSessions();
         return;
       }
+      clearPostSwitchAuthGuard();
       clearSavedBatchWindows();
       batchStore.markCancelled();
       await pushBatchKeepAliveToAllSessions();
@@ -365,6 +464,8 @@ export function createDaemonBatchKeepAliveManager({
         return;
       }
 
+      clearBatchHealthyEmails();
+      clearPostSwitchAuthGuard();
       const snap = await snapshotWindowsBeforeRestart(session);
       persistWindowLayoutSnapshot(snap);
       batchSavedDetachedItems = snap.detachedItems;
@@ -393,6 +494,8 @@ export function createDaemonBatchKeepAliveManager({
       if (raw.phase !== 'waiting_ready' || msg?.stepSeq !== raw.stepSeq || raw.assignedSessionId) return;
       const readyEmail = String(msg?.email || '').trim().toLowerCase();
       if (!readyEmail || readyEmail !== item.email.toLowerCase()) return;
+      clearPostSwitchAuthGuard();
+      recordHealthyAccountEmail(item.email, { fromBatch: true });
       session.activeEmail = String(msg?.email || '').trim();
       raw.assignedSessionId = session.targetId;
       raw.assignedStepToken = crypto.randomUUID();
@@ -457,10 +560,26 @@ export function createDaemonBatchKeepAliveManager({
   };
 
 
+  const failCurrentBatchStep = async (reason = '登录态校验未通过') => {
+    const raw = batchStore.getRaw();
+    if (!raw.active || batchDriverInFlight || isSwitchInFlight() || raw.phase !== 'waiting_ready') {
+      return false;
+    }
+    const item = raw.items[raw.currentIndex];
+    if (!item) return false;
+    item.status = 'failed';
+    item.detail = String(reason || '登录态校验未通过').trim();
+    await pushBatchKeepAliveToAllSessions();
+    await advanceBatchAfterCurrentItem();
+    return true;
+  };
+
   return {
     pushBatchKeepAliveToSession,
     pushBatchKeepAliveToAllSessions,
     checkBatchKeepAliveTimeouts,
     handleBatchKeepAliveAction,
+    failCurrentBatchStep,
+    finishBatchReturnVerification,
   };
 }

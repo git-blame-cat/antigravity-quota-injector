@@ -6,6 +6,10 @@ import { resolveContextTier } from './token-pricing.mjs';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 const UUID_RE = /^[0-9a-f-]{36}$/i;
+// CortexStepStatus active values: 1=PENDING, 2=RUNNING, 8=GENERATING, 9=WAITING, 11=QUEUED (4=INVALID is terminal).
+const ACTIVE_STEP_STATUSES = [1, 2, 8, 9, 11];
+const ACTIVE_STEP_STATUS_SET = new Set(ACTIVE_STEP_STATUSES);
+const ACTIVE_STEP_STATUS_SQL = ACTIVE_STEP_STATUSES.join(', ');
 
 /**
  * Decode a raw protobuf wire buffer into a Map<fieldNumber, Uint8Array | number | Array>.
@@ -149,8 +153,7 @@ function readTimestampSec(buf) {
 }
 
 function isActiveStepStatus(status) {
-  const s = Number(status);
-  return s === 1 || s === 2 || s === 4;
+  return ACTIVE_STEP_STATUS_SET.has(Number(status));
 }
 
 function extractStepMaxTimestampSec(metaMap) {
@@ -620,7 +623,7 @@ export function parseConversationTurns(dbPath, cascadeId = '', { prevPayload = n
       }
       if (prefixMatches) {
         const hasEarlierRunning = db
-          .prepare('SELECT 1 FROM steps WHERE idx < ? AND status IN (1, 2, 4) LIMIT 1')
+          .prepare(`SELECT 1 FROM steps WHERE idx < ? AND status IN (${ACTIVE_STEP_STATUS_SQL}) LIMIT 1`)
           .get(prevMeta.tailStartIdx);
         const curFrozenGenCount =
           prevMeta.maxFrozenGenIdx >= 0
@@ -651,7 +654,7 @@ export function parseConversationTurns(dbPath, cascadeId = '', { prevPayload = n
           if (!genSpillsBeforeTail) {
             const tailSteps = db
               .prepare(
-                `SELECT ${selectCols.join(', ')} FROM steps WHERE idx >= ? AND (step_type IN (14, 15, 101, 132) OR status IN (1, 2, 4)) ORDER BY idx ASC`
+                `SELECT ${selectCols.join(', ')} FROM steps WHERE idx >= ? AND (step_type IN (14, 15, 101, 132) OR status IN (${ACTIVE_STEP_STATUS_SQL})) ORDER BY idx ASC`
               )
               .all(prevMeta.tailStartIdx);
             const tailUserIndices = userStepIndices.slice(prevMeta.frozenCount);
@@ -690,7 +693,7 @@ export function parseConversationTurns(dbPath, cascadeId = '', { prevPayload = n
 
     const allSteps = db
       .prepare(
-        `SELECT ${selectCols.join(', ')} FROM steps WHERE step_type IN (14, 15, 101, 132) OR status IN (1, 2, 4) ORDER BY idx ASC`
+        `SELECT ${selectCols.join(', ')} FROM steps WHERE step_type IN (14, 15, 101, 132) OR status IN (${ACTIVE_STEP_STATUS_SQL}) ORDER BY idx ASC`
       )
       .all();
     const genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();

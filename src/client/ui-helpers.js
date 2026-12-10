@@ -70,6 +70,20 @@ export function isClaudeQuotaVisible() {
   return state.showClaudeQuota === true;
 }
 
+export function isWorkbenchUiReady() {
+  try {
+    if (typeof document === 'undefined' || typeof location === 'undefined') return false;
+    const pathname = String(location.pathname || '');
+    if (pathname === '/onboarding' || pathname.startsWith('/onboarding/')) return false;
+    if (document.querySelector('[data-testid="unauthenticated-standalone-overlay"]')) return false;
+    return Boolean(
+      document.querySelector('[data-testid="sidebar-split"], .bg-sidebar, [data-testid="conversation-view"]')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function sendUpdateAction(payload) {
   callDaemon('update', payload || {});
 }

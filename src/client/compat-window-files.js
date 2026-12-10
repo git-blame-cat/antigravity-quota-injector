@@ -33,6 +33,7 @@ import {
 } from './sidebar-groups-ui.js';
 import {
   findSidebarRoot,
+  isWorkbenchUiReady,
   sendFileAction,
   sendUiPrefsAction,
   sendWindowAction,
@@ -90,7 +91,8 @@ function evaluateHostCompatibilitySnapshot() {
   const pathname = String(window.location?.pathname || '');
   const isChatRoute = pathname === '/' || pathname.startsWith('/c/');
   const isAuthenticatedWorkbench = Boolean(
-    state.userProfile?.email || state.quotaData?.groups?.length || pathname.startsWith('/c/')
+    isWorkbenchUiReady() &&
+      (state.userProfile?.email || state.quotaData?.groups?.length || pathname.startsWith('/c/'))
   );
 
   const checks = [];

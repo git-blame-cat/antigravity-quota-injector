@@ -144,6 +144,7 @@ import {
   ensureTooltipEl,
   extractCascadeId,
   findSidebarRoot,
+  isWorkbenchUiReady,
   sendUiPrefsAction,
   sendWindowAction,
 } from './ui-helpers.js';
@@ -1380,7 +1381,7 @@ export function startLifecycle() {
       const email = state.userProfile?.email || '';
       const planName = state.userProfile?.planName || '';
       const saveSig = email ? `${email.toLowerCase()}|${planName}` : '';
-      if (state.accountsSupported && email && state.autoSavedSignature !== saveSig) {
+      if (state.accountsSupported && email && isWorkbenchUiReady() && state.autoSavedSignature !== saveSig) {
         state.autoSavedSignature = saveSig;
         sendAccountAction({ type: 'save', silent: true });
       } else {

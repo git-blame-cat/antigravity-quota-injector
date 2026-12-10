@@ -401,6 +401,11 @@ body.aq-resizing-conv-width .aq-conv-width-resizer {
   background: rgba(255, 255, 255, 0.09);
 }
 
+/* 隐藏宿主模型选择器内自带的黄色/预警配额仪表盘图标，避免与配额胶囊重复 */
+[data-testid="model-selector-trigger"] > div[data-tooltip-id]:has(> svg) {
+  display: none !important;
+}
+
 #aq-context-chip,
 #aq-quota-chip {
   display: inline-flex;
@@ -1593,6 +1598,22 @@ html[data-aq-quota-theme="macos"] :is(body.dark, body.theme-dark),
 :is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-q-acct-unstarted-pill {
   background: rgba(255, 255, 255, 0.08);
   color: #a1a1aa;
+}
+.aq-q-acct-auth-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 14px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+  background: rgba(215, 0, 21, 0.1);
+  color: #c70014;
+}
+:is(body.dark, body.theme-dark, html.dark, html[data-theme="dark"], html[data-ag-theme-mode="dark"]) .aq-q-acct-auth-pill {
+  background: rgba(255, 69, 58, 0.16);
+  color: #ff6961;
 }
 .aq-q-acct-plan {
   font-size: 10px;
@@ -3852,6 +3873,14 @@ html[data-aq-detached-chat="1"][data-aq-platform="mac"] [class*="@container/titl
   line-height: 1.35;
   letter-spacing: -0.006em;
   user-select: none;
+  overflow: hidden;
+}
+.aq-grp-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
   overflow-y: hidden;
   overflow-x: hidden;
 }
